@@ -31,6 +31,37 @@ import {
 import { copyTextWithFallback } from '@/lib/photos/caption-outcomes'
 import { FLUSH_FAILED_MESSAGE, runSaveAndSubmit } from '@/lib/photos/caption-submit'
 import { usePackQueue } from '@/lib/photos/photo-queue'
+import { clearNoteShadowIfIdentity } from '@/lib/photos/capture-note-shadow'
+import { canonicalCaption } from '@/lib/photos/caption-canonical'
+import { listQueuedCaptionsForPack } from '@/lib/photos/photo-queue-db'
+import {
+  acknowledgeDeviceCaption,
+  freshSubmitCheck,
+  isDeviceCaptionAcknowledged,
+  readDeviceCaptions,
+  submittedDeviceCaptionItems,
+  unresolvedDeviceCaptions,
+  type DeviceCaption,
+  type DeviceScan,
+  type RecoveryScope,
+  type UnresolvedDeviceCaption,
+} from '@/lib/photos/recovery-captions'
+
+/** Who is viewing, for verifying capture captions left on this device. */
+export type DeviceCaptionScope = {
+  userId: string
+  companyId: string
+  /** photoId -> the server's uploader (photos.uploaded_by, or the upload
+   *  intent's created_by for a photo not in the pack). */
+  uploaderById: Record<string, string | null>
+}
+
+const EMPTY_SCAN: DeviceScan = { captions: new Map(), otherSignIn: new Set(), queueReadable: true }
+
+/** Read both device caption sources (read-only) for the signed-in user. */
+function scanDevice(scope: RecoveryScope, uploaderById: Record<string, string | null>): Promise<DeviceScan> {
+  return readDeviceCaptions(scope, uploaderById, { readQueue: listQueuedCaptionsForPack })
+}
 
 /**
  * Pack-report caption editor (P0, 22 Oct 2026).
@@ -70,24 +101,49 @@ type EditorCtx = {
   submitting: boolean
   submitError: string | null
   submitConflict: boolean
+  /** The signed-in user's own capture captions still on this device that
+   *  differ from the editor's caption (or disagree with each other) for an
+   *  attached photo. Each one blocks submission until the owner decides
+   *  (recovery-captions.ts). Never another sign-in's records. */
+  deviceCaptions: UnresolvedDeviceCaption[]
+  /** Photos with device records of another sign-in: a count only. */
+  otherSignInCount: number
+  photoNumber: (photoId: string) => number
+  /** Put one of the owner's verified device texts into the report editor. */
+  applyDeviceCaption: (photoId: string, text: string) => void
+  /** Keep the report caption: record the owner's decision on this device. */
+  keepReportCaption: (photoId: string) => void
 }
 
 const Ctx = createContext<EditorCtx | null>(null)
+
+export const DEVICE_CAPTIONS_BLOCK_MESSAGE =
+  'Captions you typed on the capture screen are still on this phone and differ from the report. ' +
+  'Choose for each one below before submitting.'
+
+export const DEVICE_UNREADABLE_MESSAGE =
+  "This phone's photo storage could not be read, so captions saved on it could not be checked. " +
+  'Nothing was submitted. Try again.'
 
 export function PackCaptionProvider({
   propertyId,
   packId,
   serverNotes,
+  deviceScope,
   children,
 }: {
   propertyId: string
   packId: string
   /** photoId -> server-rendered caption (null = none). */
   serverNotes: Record<string, string | null>
+  deviceScope: DeviceCaptionScope
   children: ReactNode
 }) {
   const router = useRouter()
   const [, setTick] = useState(0)
+  const [deviceScan, setDeviceScan] = useState<DeviceScan>(EMPTY_SCAN)
+  // Bumped after an owner decision so acknowledgement reads are re-run.
+  const [ackTick, setAckTick] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitConflict, setSubmitConflict] = useState(false)
@@ -166,6 +222,85 @@ export function PackCaptionProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, manifestKey])
 
+  // CAPTURE CAPTIONS LEFT ON THIS DEVICE (30 Nov 2026, rev 2). Both device
+  // sources (photo-queue IndexedDB record + capture shadow) are read
+  // READ-ONLY, and only the signed-in user's own records for photos they
+  // uploaded are exposed. Read after mount, when the manifest changes, when
+  // another tab writes (storage event) and when the page becomes visible.
+  // An agreed caption IDENTICAL to the server-confirmed caption is proven
+  // delivered: only its shadow copy is cleared, by exact identity.
+  const scopeKey = `${deviceScope.userId}\u0000${deviceScope.companyId}`
+  const recoveryScope: RecoveryScope = useMemo(
+    () => ({ packId, userId: deviceScope.userId, companyId: deviceScope.companyId, propertyId }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [packId, propertyId, scopeKey],
+  )
+  const readScan = useCallback(
+    () => scanDevice(recoveryScope, deviceScope.uploaderById),
+    // uploaders are read through the manifest key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [recoveryScope, manifestKey],
+  )
+  const refreshDeviceScan = useCallback(async () => {
+    const scan = await readScan()
+    for (const cap of [...scan.captions.values()]) {
+      if (
+        cap.state === 'agreed' &&
+        cap.shadowEditId &&
+        cap.photoId in serverNotes &&
+        canonicalCaption(serverNotes[cap.photoId]) === cap.text
+      ) {
+        clearNoteShadowIfIdentity(packId, cap.photoId, cap.shadowEditId)
+      }
+    }
+    setDeviceScan(scan)
+    // serverNotes is read through the manifest key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readScan, packId])
+  useEffect(() => {
+    let live = true
+    let pending: ReturnType<typeof setTimeout> | undefined
+    // Debounced: another tab journals captions on every keystroke, and each
+    // refresh reads IndexedDB. The submit tap always re-reads regardless.
+    const run = () => {
+      if (pending) clearTimeout(pending)
+      pending = setTimeout(() => {
+        if (live) void refreshDeviceScan()
+      }, 300)
+    }
+    const t = setTimeout(() => {
+      if (live) void refreshDeviceScan()
+    }, 0)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') run()
+    }
+    window.addEventListener('storage', run)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      live = false
+      clearTimeout(t)
+      if (pending) clearTimeout(pending)
+      window.removeEventListener('storage', run)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [refreshDeviceScan])
+
+  const isAcked = useCallback(
+    (cap: DeviceCaption) => isDeviceCaptionAcknowledged(recoveryScope, cap),
+    // ackTick re-runs the read after an owner decision.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [recoveryScope, ackTick],
+  )
+
+  const photoIds = Object.keys(serverNotes)
+  const deviceCaptions = unresolvedDeviceCaptions(
+    deviceScan.captions,
+    photoIds,
+    (id) => controller.textFor(id),
+    isAcked,
+  )
+  const otherSignInCount = photoIds.filter((id) => deviceScan.otherSignIn.has(id)).length
+
   const page = controller.pageStatus()
 
   // Leaving with unsynced captions must warn (they ARE still on the device,
@@ -190,6 +325,24 @@ export function PackCaptionProvider({
     setSubmitConflict(false)
     void (async () => {
       try {
+        // SUBMIT GUARD (30 Nov 2026, rev 2): a FRESH read of both device
+        // sources at the tap — never the render-time snapshot, which may
+        // predate a write from another tab. Fails closed when the photo
+        // queue cannot be read. Browser evidence only: the server proves
+        // nothing about device captions.
+        const check = await freshSubmitCheck(
+          readScan,
+          Object.keys(serverNotes),
+          (id) => controller.textFor(id),
+          (cap) => isDeviceCaptionAcknowledged(recoveryScope, cap),
+        )
+        setDeviceScan(check.scan)
+        if (!check.ok) {
+          setSubmitError(
+            check.reason === 'unreadable' ? DEVICE_UNREADABLE_MESSAGE : DEVICE_CAPTIONS_BLOCK_MESSAGE,
+          )
+          return
+        }
         // runSaveAndSubmit (behaviour-tested): freezes editing, STOPS if any
         // caption is not server-confirmed, sends the complete manifest with
         // baselines, and acknowledges only what the server confirmed.
@@ -231,7 +384,7 @@ export function PackCaptionProvider({
         setSubmitting(false)
       }
     })()
-  }, [controller, packId, propertyId, router])
+  }, [controller, packId, propertyId, router, readScan, recoveryScope, serverNotes])
 
   const value: EditorCtx = {
     textFor: (id) => controller.textFor(id),
@@ -255,7 +408,15 @@ export function PackCaptionProvider({
           ? `Removed photo (${o.photoId}): ${o.text || '(blank)'}`
           : `Other copy on this device (${o.photoId}): ${o.text || '(blank)'}`,
       )
-      const text = [...current, ...removed].join('\n')
+      // The signed-in user's own device captions only (verified scan).
+      const onDevice = deviceCaptions.flatMap((d) =>
+        d.state === 'agreed'
+          ? [`Capture caption on this device (${d.photoId}): ${d.text || '(blank)'}`]
+          : d.candidates.map(
+              (c) => `Capture caption on this device (${d.photoId}): ${c.text || '(blank)'}`,
+            ),
+      )
+      const text = [...current, ...removed, ...onDevice].join('\n')
       void copyTextWithFallback(
         text,
         typeof navigator === 'undefined' ? null : navigator.clipboard,
@@ -270,6 +431,42 @@ export function PackCaptionProvider({
     submitting,
     submitError,
     submitConflict,
+    deviceCaptions,
+    otherSignInCount,
+    photoNumber: (id) => photoIds.indexOf(id) + 1,
+    // EXPLICIT owner choice: put one of their verified device texts into the
+    // editor; the report's device-durable journal + autosave + submit gate
+    // take over. GUARANTEE (differs from automatic recovery): for an agreed
+    // caption the capture SHADOW is cleared as soon as the editor's own
+    // device journal holds the text — BEFORE the server acknowledges it.
+    // The text is then protected by the report journal, not the shadow.
+    // Queue records are never touched. For a disagreement, nothing is
+    // cleared: the choice is recorded and both copies stay on the device.
+    applyDeviceCaption: (id, text) => {
+      if (submittingRef.current) return
+      const cap = deviceScan.captions.get(id)
+      if (!cap || !cap.candidates.some((c) => c.text === text)) return
+      if (!controller.edit(id, text)) return // frozen while submitting
+      if (cap.state === 'conflict') {
+        acknowledgeDeviceCaption(recoveryScope, cap)
+        setAckTick((n) => n + 1)
+        return
+      }
+      if (cap.shadowEditId && controller.pageStatus().deviceDurable) {
+        clearNoteShadowIfIdentity(packId, id, cap.shadowEditId)
+        void refreshDeviceScan()
+      }
+    },
+    // EXPLICIT owner choice (confirmed in the UI): keep the report's caption.
+    // Records the decision for exactly these device copies; deletes nothing,
+    // so the owner can still copy the text later (submitted-report panel).
+    keepReportCaption: (id) => {
+      if (submittingRef.current) return
+      const cap = deviceScan.captions.get(id)
+      if (!cap) return
+      acknowledgeDeviceCaption(recoveryScope, cap)
+      setAckTick((n) => n + 1)
+    },
   }
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
@@ -453,6 +650,8 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
     packId,
     orphans,
     discardOrphans,
+    deviceCaptions,
+    otherSignInCount,
   } = useEditor()
   const orphanIds = Object.keys(orphans)
   // The device photo queue gate this page had before (via PackSubmitButton)
@@ -460,10 +659,13 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
   // The finalize RPC re-proves all of it server-side regardless.
   const queue = usePackQueue(packId)
   const queueBlocked = queue.summary.blocking || queue.storageError !== null
-  const blocked = page.blocking || queueBlocked || submitting
+  const deviceBlocked = deviceCaptions.length > 0
+  const blocked = page.blocking || queueBlocked || deviceBlocked || submitting
   const reason = submitting
     ? 'Submitting…'
-    : page.conflicts > 0
+    : deviceBlocked
+      ? DEVICE_CAPTIONS_BLOCK_MESSAGE
+      : page.conflicts > 0
       ? 'Some captions were changed on another device — choose a version for each highlighted photo.'
       : page.failed > 0
       ? 'Some captions could not be saved. Check your connection, then tap Retry saving.'
@@ -474,6 +676,17 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
           : undefined
   return (
     <div className="flex flex-col gap-2">
+      {deviceBlocked && !submitting ? <DeviceCaptionDecisions /> : null}
+      {/* SHARED PHONES: another sign-in's records never block, are never
+          shown and cannot be deleted here — a generic notice only. */}
+      {otherSignInCount > 0 && !submitting ? (
+        <p className="text-[11px] text-slate-600">
+          This phone also holds information for {otherSignInCount} photo
+          {otherSignInCount === 1 ? '' : 's'} in this pack saved under another sign-in. It is
+          not shown or used here. Ask the person who took the photo
+          {otherSignInCount === 1 ? '' : 's'}.
+        </p>
+      ) : null}
       {submitError ? (
         <p
           role="alert"
@@ -603,6 +816,81 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
 }
 
 /**
+ * SUBMIT GUARD UI (30 Nov 2026, rev 2): the signed-in user's OWN capture
+ * captions still on this device that differ from the report's caption (or
+ * disagree with each other), with an explicit choice each. Nothing here
+ * deletes a device copy except the agreed-caption shadow once the report
+ * journal holds the chosen text (see applyDeviceCaption).
+ */
+function DeviceCaptionDecisions() {
+  const { deviceCaptions, photoNumber, applyDeviceCaption, keepReportCaption } = useEditor()
+  const useBtn =
+    'min-h-10 rounded border border-emerald-400 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-900'
+  return (
+    <div role="status" className="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+      <p className="font-semibold">
+        {deviceCaptions.length} caption{deviceCaptions.length === 1 ? '' : 's'} you typed on the
+        capture screen {deviceCaptions.length === 1 ? 'is' : 'are'} still on this phone and{' '}
+        {deviceCaptions.length === 1 ? 'differs' : 'differ'} from the report. Choose for each:
+      </p>
+      <ul className="mt-2 space-y-2">
+        {deviceCaptions.map((d) => (
+          <li key={d.photoId} className="rounded border border-amber-200 bg-white p-2 break-words">
+            <p className="font-medium text-slate-800">Photo {photoNumber(d.photoId)}</p>
+            {d.state === 'agreed' ? (
+              <p className="mt-0.5">
+                <span className="font-medium">On this phone:</span> {d.text || <em>(blank)</em>}
+              </p>
+            ) : (
+              <p className="mt-0.5 text-amber-800">
+                Two different captions for this photo are saved on this phone. Neither is used
+                unless you choose it:
+              </p>
+            )}
+            <p className="mt-0.5">
+              <span className="font-medium">In the report:</span> {d.current || <em>(blank)</em>}
+            </p>
+            <div className="mt-2 flex flex-col gap-2">
+              {d.state === 'agreed' ? (
+                <button type="button" onClick={() => applyDeviceCaption(d.photoId, d.text)} className={useBtn}>
+                  Use the caption from this phone
+                </button>
+              ) : (
+                d.candidates.map((c) => (
+                  <button
+                    key={`${c.origin}:${c.editId ?? c.v}`}
+                    type="button"
+                    onClick={() => applyDeviceCaption(d.photoId, c.text)}
+                    className={`${useBtn} text-left`}
+                  >
+                    Use: {c.text || <em>(blank)</em>}
+                  </button>
+                ))
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const ok =
+                    typeof window === 'undefined' ||
+                    window.confirm(
+                      'Keep the report caption? The caption on this phone is not deleted — ' +
+                        'you can still copy it later.',
+                    )
+                  if (ok) keepReportCaption(d.photoId)
+                }}
+                className="min-h-10 rounded border border-amber-400 bg-white px-3 py-1.5 font-medium"
+              >
+                Keep the report caption
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+/**
  * SUBMITTED-PACK RECOVERY (rev 5). Mounted on the report of a SUBMITTED
  * (immutable, read-only) pack. Compares this device's leftover caption drafts
  * with the FINAL server captions: proven-identical drafts are cleared (the
@@ -610,25 +898,66 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
  * belongs to a photo not in the submitted pack is shown for copy / manual
  * copy and kept until the inspector explicitly discards it. It never calls
  * the server and never mutates the submitted pack.
+ *
+ * CAPTURE CAPTIONS (30 Nov 2026, rev 2): evaluated only against the
+ * CURRENT sign-in and each photo's server uploader. Only the owner's own
+ * captions (both device sources) are shown, copy-only; photo-queue copies
+ * are never deleted here. Another sign-in's records: a generic count only,
+ * no content, no discard.
  */
 export function SubmittedCaptionRecovery({
+  propertyId,
   packId,
   serverNotes,
+  deviceScope,
 }: {
+  propertyId: string
   packId: string
   serverNotes: Record<string, string | null>
+  deviceScope: DeviceCaptionScope
 }) {
   const [items, setItems] = useState<SubmittedRecoveryItem[]>([])
+  const [otherSignIn, setOtherSignIn] = useState(0)
   const [backup, setBackup] = useState<BackupState>({ status: 'idle' })
   const manifestKey = captionManifestKey(serverNotes)
+  const scopeKey = `${deviceScope.userId}\u0000${deviceScope.companyId}`
   useEffect(() => {
+    let live = true
     // Device storage exists only in the browser: read it after mount.
-    const found = applySubmittedRecovery(packId, serverNotes)
-    queueMicrotask(() => setItems(found))
-    // serverNotes is captured through its content key.
+    // Report-page drafts AND capture-screen captions left on this device:
+    // only proven-identical copies are cleared.
+    const scope: RecoveryScope = {
+      packId,
+      userId: deviceScope.userId,
+      companyId: deviceScope.companyId,
+      propertyId,
+    }
+    const journal = applySubmittedRecovery(packId, serverNotes)
+    void scanDevice(scope, deviceScope.uploaderById).then((scan) => {
+      if (!live) return
+      setItems([...journal, ...submittedDeviceCaptionItems(scope, scan, serverNotes)])
+      setOtherSignIn(scan.otherSignIn.size)
+    })
+    return () => {
+      live = false
+    }
+    // serverNotes / uploaders are captured through the content keys.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [packId, manifestKey])
-  if (items.length === 0) return null
+  }, [packId, propertyId, manifestKey, scopeKey])
+  if (items.length === 0 && otherSignIn === 0) return null
+  if (items.length === 0) {
+    return (
+      <div className="mx-auto max-w-4xl px-6 pt-4 print:hidden">
+        <p role="status" className="text-xs text-slate-600">
+          This phone holds information for {otherSignIn} photo{otherSignIn === 1 ? '' : 's'} of
+          this pack saved under another sign-in. It is not shown here. Ask the person who took
+          the photo{otherSignIn === 1 ? '' : 's'}.
+        </p>
+      </div>
+    )
+  }
+  const discardable = items.filter((it) => !it.copyOnly)
+  const copyOnlyCount = items.length - discardable.length
   const text = items
     .map((it) =>
       it.kind === 'differs'
@@ -674,23 +1003,38 @@ export function SubmittedCaptionRecovery({
           >
             Copy my captions
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              const ok =
-                typeof window === 'undefined' ||
-                window.confirm('Discard these captions from this device? This cannot be undone.')
-              if (ok) {
-                // Removes exactly the copies shown (unchanged since read).
-                discardDeviceCaptions(items)
-                setItems([])
-              }
-            }}
-            className="rounded border border-amber-400 bg-white px-2 py-1 font-medium"
-          >
-            Discard from this device
-          </button>
+          {discardable.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                const ok =
+                  typeof window === 'undefined' ||
+                  window.confirm('Discard these captions from this device? This cannot be undone.')
+                if (ok) {
+                  // Removes exactly the copies shown (unchanged since read);
+                  // copy-only items (photo queue) are never deleted here.
+                  discardDeviceCaptions(discardable)
+                  setItems((prev) => prev.filter((it) => it.copyOnly))
+                }
+              }}
+              className="rounded border border-amber-400 bg-white px-2 py-1 font-medium"
+            >
+              Discard from this device
+            </button>
+          ) : null}
         </div>
+        {copyOnlyCount > 0 ? (
+          <p className="mt-1 text-xs">
+            {copyOnlyCount} of these {copyOnlyCount === 1 ? 'is' : 'are'} kept in this
+            phone&apos;s photo storage and can only be copied here.
+          </p>
+        ) : null}
+        {otherSignIn > 0 ? (
+          <p className="mt-1 text-xs">
+            This phone also holds information for {otherSignIn} photo
+            {otherSignIn === 1 ? '' : 's'} saved under another sign-in. It is not shown here.
+          </p>
+        ) : null}
         {backup.status === 'copied' ? (
           <p className="mt-1 text-xs text-emerald-700">Captions copied to the clipboard.</p>
         ) : null}

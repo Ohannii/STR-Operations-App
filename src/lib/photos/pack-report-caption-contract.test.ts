@@ -75,8 +75,12 @@ describe('pack report page — caption editor wiring', () => {
     expect(guard).toBeGreaterThan(-1)
     expect(provider).toBeGreaterThan(submittedEnd)
     // rev 5: a SUBMITTED pack gets only the read-only device-draft recovery
-    // panel — no editor, no provider, no submit.
-    expect(submittedBranch).toContain('<SubmittedCaptionRecovery packId={pack.id} serverNotes={serverNotes} />')
+    // panel — no editor, no provider, no submit. Since 30 Nov 2026 (PR #80
+    // rev 2) it also takes the current sign-in and per-photo uploaders so
+    // device capture captions are evaluated only for their owner.
+    expect(submittedBranch).toMatch(
+      /<SubmittedCaptionRecovery\s+propertyId=\{property\.id\}\s+packId=\{pack\.id\}\s+serverNotes=\{serverNotes\}\s+deviceScope=\{deviceScope\}\s+\/>/,
+    )
     expect(submittedBranch).not.toContain('PackCaptionProvider')
     expect(submittedBranch).not.toContain('PackCaptionSubmit')
   })
