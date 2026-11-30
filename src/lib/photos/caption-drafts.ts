@@ -607,6 +607,10 @@ export type SubmittedRecoveryItem = {
   kind: 'differs' | 'not_in_pack'
   /** The exact records shown (compare-and-remove on explicit discard). */
   sources: ReadonlyArray<{ key: string; raw: string }>
+  /** True when (some of) this text is held where this panel never deletes
+   *  (e.g. the photo queue): it is shown for copying only and an explicit
+   *  discard leaves it in place (recovery-captions.ts). */
+  copyOnly?: boolean
 }
 
 /**

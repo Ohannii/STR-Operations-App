@@ -2,6 +2,7 @@
 
 import type { QueuedPhotoMeta, QueuedPhotoState } from '@/lib/photos/photo-queue-state'
 import { DeadlineError, withDeadline } from '@/lib/util/deadline'
+import { queuedCaptionOf, type QueuedCaption } from '@/lib/photos/recovery-captions'
 
 /**
  * App-private durable store for captured pre-arrival photos (Outcome 3).
@@ -296,6 +297,54 @@ export async function listQueuedIdsForPack(packId: string): Promise<string[]> {
     (s) => s.index(IDX_PACK).getAllKeys(packId) as IDBRequest<IDBValidKey[]>,
   )
   return (keys ?? []).map(String).sort()
+}
+
+/**
+ * CAPTION READER (caption recovery, 30 Nov 2026 rev 2). READ-ONLY: one
+ * readonly transaction, a cursor over the pack index, and each record is
+ * projected at once onto its caption fields (queuedCaptionOf). It never
+ * writes, claims, patches or deletes, never changes a record's state and
+ * never starts a drain. Image Blobs stored in IndexedDB come back as lazy
+ * handles: their bytes are not read here (no arrayBuffer / FileReader), and
+ * the handles are dropped by the projection.
+ */
+export async function listQueuedCaptionsForPack(packId: string): Promise<QueuedCaption[]> {
+  const work = openDb().then(
+    (db) =>
+      new Promise<QueuedCaption[]>((resolve, reject) => {
+        const out: QueuedCaption[] = []
+        let t: IDBTransaction
+        try {
+          t = db.transaction(STORE, 'readonly')
+          const req = t.objectStore(STORE).index(IDX_PACK).openCursor(IDBKeyRange.only(packId))
+          req.onsuccess = () => {
+            const cursor = req.result
+            if (!cursor) return
+            const rec = cursor.value as QueuedPhotoRecord
+            if (rec && typeof rec.id === 'string') out.push(queuedCaptionOf(rec))
+            cursor.continue()
+          }
+        } catch (err) {
+          reject(
+            new PhotoQueueUnavailableError(
+              err instanceof Error ? err.message : 'Device storage error.',
+            ),
+          )
+          return
+        }
+        t.oncomplete = () => resolve(out)
+        t.onabort = () =>
+          reject(
+            new PhotoQueueUnavailableError(
+              t.error?.message ?? 'Device storage transaction aborted.',
+            ),
+          )
+        t.onerror = () => {
+          // handled by onabort
+        }
+      }),
+  )
+  return bounded('Reading captions on device', work)
 }
 
 export async function patchQueuedPhoto(
