@@ -15,6 +15,7 @@ import {
   interpretSubmitRpc,
 } from '@/lib/photos/caption-outcomes'
 import type { SubmitActionResult } from '@/lib/photos/caption-submit'
+import { classifyRecoverError, type RecoverCallResult } from '@/lib/photos/recovery-captions'
 
 /**
  * Evidence-pack lifecycle server actions.
@@ -490,7 +491,7 @@ export async function submitPackWithCaptionsAction(input: {
 }
 
 // ----------------------------------------------------------------
-// recoverPrearrivalPhotoIntentAction — rescue already-uploaded bytes
+// recoverPrearrivalPhotoAction — rescue already-uploaded bytes
 // ----------------------------------------------------------------
 //
 // If the images reached Storage but the attach response was lost (tab closed,
@@ -499,30 +500,43 @@ export async function submitPackWithCaptionsAction(input: {
 // an inspector is never sent back to a property whose photos are already
 // stored. If the bytes really are absent the RPC says so, and the only
 // remaining option is recapture or an audited exclusion.
-export async function recoverPrearrivalPhotoIntentAction(formData: FormData) {
-  const propertyId = String(formData.get('property_id') ?? '').trim()
-  const photoId = String(formData.get('photo_id') ?? '').trim()
-  const returnTo = safeReturnTo(formData.get('return_to'), propertyId)
-  const url = returnTo ?? `/properties/${propertyId}`
-
+//
+// RESULT, NOT REDIRECT (caption recovery fix, 30 Nov 2026): the client's
+// "Recover all" runs this per photo with bounded concurrency, restores the
+// photo's verified device caption right after a successful recovery, and
+// refreshes the page ONCE at the end. Idempotent: an already-rescued photo
+// answers 'already_completed'. The page is revalidated by the client's
+// single router.refresh(), not per photo.
+export async function recoverPrearrivalPhotoAction(input: {
+  propertyId: string
+  photoId: string
+}): Promise<RecoverCallResult> {
+  const propertyId = String(input?.propertyId ?? '').trim()
+  const photoId = String(input?.photoId ?? '').trim()
   if (!propertyId || !photoId) {
-    redirect(`/dashboard?error=${encodeURIComponent('Missing photo reference.')}`)
+    return { ok: false, kind: 'failed', error: 'Missing photo reference.', retryable: false }
   }
 
   const ctx = await getUserContext()
-  if (!ctx || !ctx.company) redirect('/login')
+  if (!ctx || !ctx.company) {
+    return {
+      ok: false,
+      kind: 'failed',
+      error: 'You appear to be signed out. Log in again.',
+      retryable: false,
+    }
+  }
 
   const supabase = await createClient()
-  const { error } = await supabase.rpc('recover_prearrival_photo_intent', {
+  const { data, error } = await supabase.rpc('recover_prearrival_photo_intent', {
     p_photo_id: photoId,
   })
   if (error) {
-    console.error('[packs/recover-intent] rpc error:', error)
-    redirect(`${url}?error=${encodeURIComponent(error.message)}`)
+    console.error('[packs/recover-intent] rpc error:', error.code ?? 'unknown')
+    const c = classifyRecoverError(error)
+    return { ok: false, kind: c.kind, error: c.error, retryable: c.retryable }
   }
-
-  revalidatePath(`/properties/${propertyId}`)
-  redirect(`${url}?intent_recovered=1`)
+  return { ok: true, outcome: data === 'already_completed' ? 'already_completed' : 'recovered' }
 }
 
 
