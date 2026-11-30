@@ -11,12 +11,13 @@ import {
 import { usePackQueue } from '@/lib/photos/photo-queue'
 import { filterTrueOrphans, ORPHAN_GRACE_MS } from '@/lib/photos/photo-queue-state'
 import { clearNoteShadowIfIdentity } from '@/lib/photos/capture-note-shadow'
+import { listQueuedCaptionsForPack } from '@/lib/photos/photo-queue-db'
 import {
-  deviceCaptionsForPack,
+  lookupFromScan,
+  readDeviceCaptions,
   runRecoverAll,
   summarizeRecovery,
-  unverifiedReasonText,
-  type DeviceCaption,
+  type DeviceScan,
   type RecoverOutcome,
 } from '@/lib/photos/recovery-captions'
 
@@ -46,11 +47,13 @@ export type UnresolvedIntent = {
  *
  * CAPTIONS (field incident, 30 Nov 2026): recovery used to take nothing from
  * the device, so 45 typed captions were silently left behind. Recovery now
- * restores each photo's VERIFIED capture caption from this device (same
- * pack, photo, user, company, apartment and uploader) right after the photo
- * is attached, and never removes a caption it could not save or verify —
- * those stay on the device, are shown here, and block submission on the pack
- * report until the inspector decides.
+ * reads this browser's capture captions from BOTH device sources (photo-queue
+ * IndexedDB record and capture shadow, read-only) and restores the signed-in
+ * user's OWN caption (same pack, photo, user, company, apartment, and the
+ * server's uploader) right after the photo is attached. Another sign-in's
+ * records are never shown, used or removed — only a generic notice. Two
+ * disagreeing copies are never applied automatically. A caption is removed
+ * from the device (shadow only) only after the server confirmed its text.
  *
  * HONEST STATES: a pending intent does NOT mean the image is missing — in
  * the incident every image was in storage. Until recovery has been tried a
@@ -129,8 +132,13 @@ function photoStatusText(o: RecoverOutcome | undefined): { text: string; tone: '
   if (o.status === 'missing') {
     return { text: 'Image missing — recapture it, or exclude it below with a reason', tone: 'bad' }
   }
+  if (o.status === 'unconfirmed') {
+    return { text: o.detail ?? 'Outcome unknown — tap Try again to check', tone: 'bad' }
+  }
   return { text: o.detail ?? 'Could not recover yet — try again', tone: 'bad' }
 }
+
+const EMPTY_SCAN: DeviceScan = { captions: new Map(), otherSignIn: new Set(), queueReadable: true }
 
 function OrphanCards({
   propertyId,
@@ -148,7 +156,8 @@ function OrphanCards({
   const router = useRouter()
   const [outcomes, setOutcomes] = useState<Record<string, RecoverOutcome>>({})
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
-  const [captions, setCaptions] = useState<Map<string, DeviceCaption>>(new Map())
+  // null until this browser's device storage has been read once.
+  const [scan, setScan] = useState<DeviceScan | null>(null)
   const runningRef = useRef(false)
 
   const uploaderById = useCallback(() => {
@@ -157,16 +166,27 @@ function OrphanCards({
     return m
   }, [intents])
 
-  const readCaptions = useCallback(
-    () => deviceCaptionsForPack({ packId, userId, companyId, propertyId }, uploaderById()),
+  // Both device sources, read-only, verified against the signed-in user and
+  // the server's uploader of each photo (recovery-captions.ts).
+  const readScan = useCallback(
+    (onlyPhotoId?: string) =>
+      readDeviceCaptions({ packId, userId, companyId, propertyId }, uploaderById(), {
+        readQueue: listQueuedCaptionsForPack,
+        onlyPhotoId,
+      }),
     [packId, userId, companyId, propertyId, uploaderById],
   )
 
   // Device storage exists only in the browser: read it after mount.
   useEffect(() => {
-    const t = setTimeout(() => setCaptions(readCaptions()), 0)
-    return () => clearTimeout(t)
-  }, [readCaptions])
+    let live = true
+    void readScan().then((s) => {
+      if (live) setScan(s)
+    })
+    return () => {
+      live = false
+    }
+  }, [readScan])
 
   const recover = useCallback(
     (ids: string[]) => {
@@ -180,10 +200,11 @@ function OrphanCards({
             ids,
             recover: (photoId) => recoverPrearrivalPhotoAction({ propertyId, photoId }),
             // Read at the moment of use: never a stale render snapshot.
-            captionFor: (photoId) => readCaptions().get(photoId) ?? null,
+            captionFor: async (photoId) => lookupFromScan(await readScan(photoId), photoId),
             saveCaption: (photoId, note, expected) =>
               saveDraftPhotoCaptionAction({ photoId, note, expectedNotes: expected }),
-            clearCaption: (cap) => clearNoteShadowIfIdentity(packId, cap.photoId, cap.editId),
+            // Shadow copy only, by exact identity; queue records are never touched.
+            clearShadow: (photoId, editId) => clearNoteShadowIfIdentity(packId, photoId, editId),
             onProgress: (done, total, last) => {
               setProgress({ done, total })
               setOutcomes((prev) => ({ ...prev, [last.photoId]: last }))
@@ -193,11 +214,11 @@ function OrphanCards({
         } finally {
           runningRef.current = false
           setProgress(null)
-          setCaptions(readCaptions())
+          void readScan().then(setScan)
         }
       })()
     },
-    [packId, propertyId, readCaptions, router],
+    [packId, propertyId, readScan, router],
   )
 
   // Attached photos leave `intents` after the refresh; their outcome is kept
@@ -209,7 +230,13 @@ function OrphanCards({
   const running = progress !== null
   const ids = intents.map((i) => i.id)
   const retryIds = ids.filter((id) => !outcomes[id] || outcomes[id].retryable)
-  const captionCount = ids.filter((id) => captions.has(id) && captions.get(id)!.text !== '').length
+  const s = scan ?? EMPTY_SCAN
+  const captionCount = ids.filter((id) => {
+    const c = s.captions.get(id)
+    return c !== undefined && (c.state === 'conflict' || c.text !== '')
+  }).length
+  // Ids only: another sign-in's content is never read into this UI.
+  const otherSignInCount = ids.filter((id) => s.otherSignIn.has(id)).length
 
   return (
     <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
@@ -226,13 +253,27 @@ function OrphanCards({
                 {intents.length === 1 ? 'It was' : 'They were'} started but never attached —
                 usually because the app was closed or lost connection. If the image already
                 reached our storage, recovering attaches it without going back to the apartment.
-                Captions still saved on this phone are restored at the same time. This pack
-                cannot be submitted until each photo is attached or excluded.
+                Your own captions still saved in this browser on this phone are restored at the
+                same time. This pack cannot be submitted until each photo is attached or
+                excluded.
               </p>
-              {captionCount > 0 ? (
+              {scan && captionCount > 0 ? (
                 <p className="mt-1 text-xs font-medium text-amber-900">
-                  {captionCount} caption{captionCount === 1 ? '' : 's'} for these photos{' '}
-                  {captionCount === 1 ? 'is' : 'are'} still on this phone.
+                  {captionCount} of your caption{captionCount === 1 ? '' : 's'} for these photos{' '}
+                  {captionCount === 1 ? 'is' : 'are'} still in this browser on this phone.
+                </p>
+              ) : null}
+              {scan && !scan.queueReadable ? (
+                <p className="mt-1 text-xs font-medium text-red-700">
+                  This phone&apos;s photo storage could not be read, so captions have not been
+                  checked yet. Try again before recovering.
+                </p>
+              ) : null}
+              {otherSignInCount > 0 ? (
+                <p className="mt-1 text-xs text-amber-900">
+                  This phone also holds information for {otherSignInCount} of these photos saved
+                  under another sign-in. It is not shown or used here. Ask the person who took
+                  the photos.
                 </p>
               ) : null}
             </>
@@ -248,6 +289,9 @@ function OrphanCards({
                 : ''}
               {summary.missing > 0 ? ` · ${summary.missing} images missing` : ''}
               {summary.failed > 0 ? ` · ${summary.failed} could not be recovered yet` : ''}
+              {summary.unconfirmed > 0
+                ? ` · ${summary.unconfirmed} with no answer yet (tap Try again to check)`
+                : ''}
             </p>
           ) : null}
         </div>
@@ -284,7 +328,7 @@ function OrphanCards({
         {intents.map((intent, i) => {
           const o = outcomes[intent.id]
           const st = photoStatusText(o)
-          const cap = captions.get(intent.id)
+          const cap = s.captions.get(intent.id)
           return (
             <li key={intent.id} className="rounded-md border border-amber-200 bg-white p-2.5 min-w-0">
               <p className="text-xs font-medium text-slate-800">
@@ -303,18 +347,31 @@ function OrphanCards({
               >
                 {st.text}
               </p>
-              {cap && cap.text !== '' ? (
+              {/* Only the signed-in user's own, verified captions are shown. */}
+              {cap && cap.state === 'agreed' && cap.text !== '' ? (
                 <p className="mt-1 break-words text-[11px] text-slate-700">
-                  <span className="font-medium">Caption on this phone:</span> {cap.text}
-                  {!cap.verified ? (
-                    <span className="text-amber-800">
-                      {' '}
-                      (not applied automatically — {unverifiedReasonText(cap.reason)})
-                    </span>
-                  ) : null}
+                  <span className="font-medium">Your caption on this phone:</span> {cap.text}
                 </p>
               ) : null}
-              {o?.caption === 'kept_on_device' && o.detail ? (
+              {cap && cap.state === 'conflict' ? (
+                <div className="mt-1 break-words text-[11px] text-amber-900">
+                  <p className="font-medium">
+                    Two different captions are saved on this phone. Neither is applied
+                    automatically — choose one on the pack report:
+                  </p>
+                  <ul className="mt-0.5 list-disc pl-4">
+                    {cap.candidates.map((c) => (
+                      <li key={`${c.origin}:${c.editId ?? c.v}`}>{c.text || <em>(blank)</em>}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {scan && scan.queueReadable && !cap && !s.otherSignIn.has(intent.id) ? (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  No caption for this photo was found in this browser on this phone.
+                </p>
+              ) : null}
+              {o && o.status === 'attached' && o.detail ? (
                 <p className="mt-0.5 text-[11px] text-amber-800">{o.detail}</p>
               ) : null}
 
