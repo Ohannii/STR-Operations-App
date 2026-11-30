@@ -15,7 +15,11 @@ import {
   interpretSubmitRpc,
 } from '@/lib/photos/caption-outcomes'
 import type { SubmitActionResult } from '@/lib/photos/caption-submit'
-import { classifyRecoverError, type RecoverCallResult } from '@/lib/photos/recovery-captions'
+import {
+  classifyRecoverError,
+  parseRecoverRpcData,
+  type RecoverCallResult,
+} from '@/lib/photos/recovery-captions'
 
 /**
  * Evidence-pack lifecycle server actions.
@@ -536,7 +540,9 @@ export async function recoverPrearrivalPhotoAction(input: {
     const c = classifyRecoverError(error)
     return { ok: false, kind: c.kind, error: c.error, retryable: c.retryable }
   }
-  return { ok: true, outcome: data === 'already_completed' ? 'already_completed' : 'recovered' }
+  // Only the two documented answers count as success; anything else is an
+  // UNCONFIRMED, retryable outcome (never an invented 'recovered').
+  return parseRecoverRpcData(data)
 }
 
 
