@@ -537,6 +537,11 @@ export default async function PackReportPage({
       propertyId={property.id}
       packId={pack.id}
       serverNotes={serverNotes}
+      deviceScope={{
+        userId: ctx.user.id,
+        companyId: ctx.company.id,
+        uploaderById: Object.fromEntries(photoRows.map((p) => [p.id, p.uploaded_by])),
+      }}
     >
       {page}
     </PackCaptionProvider>

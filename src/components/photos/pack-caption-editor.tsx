@@ -31,6 +31,24 @@ import {
 import { copyTextWithFallback } from '@/lib/photos/caption-outcomes'
 import { FLUSH_FAILED_MESSAGE, runSaveAndSubmit } from '@/lib/photos/caption-submit'
 import { usePackQueue } from '@/lib/photos/photo-queue'
+import { clearNoteShadowIfIdentity } from '@/lib/photos/capture-note-shadow'
+import { canonicalCaption } from '@/lib/photos/caption-canonical'
+import {
+  applySubmittedCaptureRecovery,
+  deviceCaptionsForPack,
+  unresolvedDeviceCaptions,
+  unverifiedReasonText,
+  type DeviceCaption,
+  type UnresolvedDeviceCaption,
+} from '@/lib/photos/recovery-captions'
+
+/** Who is viewing, for verifying capture captions left on this device. */
+export type DeviceCaptionScope = {
+  userId: string
+  companyId: string
+  /** photoId -> uploader (photos.uploaded_by). */
+  uploaderById: Record<string, string | null>
+}
 
 /**
  * Pack-report caption editor (P0, 22 Oct 2026).
@@ -70,24 +88,38 @@ type EditorCtx = {
   submitting: boolean
   submitError: string | null
   submitConflict: boolean
+  /** Capture-screen captions still on this device that differ from the
+   *  editor's caption for an attached photo. Each one blocks submission
+   *  until the inspector uses it or removes it (recovery-captions.ts). */
+  deviceCaptions: UnresolvedDeviceCaption[]
+  photoNumber: (photoId: string) => number
+  applyDeviceCaption: (photoId: string) => void
+  removeDeviceCaption: (photoId: string) => void
 }
 
 const Ctx = createContext<EditorCtx | null>(null)
+
+export const DEVICE_CAPTIONS_BLOCK_MESSAGE =
+  'Captions typed on the capture screen are still on this phone and differ from the report. ' +
+  'Use or remove each one below before submitting.'
 
 export function PackCaptionProvider({
   propertyId,
   packId,
   serverNotes,
+  deviceScope,
   children,
 }: {
   propertyId: string
   packId: string
   /** photoId -> server-rendered caption (null = none). */
   serverNotes: Record<string, string | null>
+  deviceScope: DeviceCaptionScope
   children: ReactNode
 }) {
   const router = useRouter()
   const [, setTick] = useState(0)
+  const [deviceCaps, setDeviceCaps] = useState<Map<string, DeviceCaption>>(new Map())
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitConflict, setSubmitConflict] = useState(false)
@@ -166,6 +198,34 @@ export function PackCaptionProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, manifestKey])
 
+  // CAPTURE CAPTIONS LEFT ON THIS DEVICE (30 Nov 2026). Read after mount and
+  // whenever the manifest changes. A device caption IDENTICAL to the
+  // server-confirmed caption is proven delivered and is the only kind cleared
+  // automatically (by its exact identity); every other one is kept and shown.
+  const scopeKey = `${deviceScope.userId}\u0000${deviceScope.companyId}`
+  const readDeviceCaps = useCallback(() => {
+    const caps = deviceCaptionsForPack(
+      { packId, userId: deviceScope.userId, companyId: deviceScope.companyId, propertyId },
+      deviceScope.uploaderById,
+    )
+    for (const cap of [...caps.values()]) {
+      if (cap.photoId in serverNotes && canonicalCaption(serverNotes[cap.photoId]) === cap.text) {
+        clearNoteShadowIfIdentity(packId, cap.photoId, cap.editId)
+        caps.delete(cap.photoId)
+      }
+    }
+    setDeviceCaps(caps)
+    // serverNotes / uploaders are read through the manifest key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [packId, propertyId, scopeKey, manifestKey])
+  useEffect(() => {
+    const t = setTimeout(readDeviceCaps, 0)
+    return () => clearTimeout(t)
+  }, [readDeviceCaps])
+
+  const photoIds = Object.keys(serverNotes)
+  const deviceCaptions = unresolvedDeviceCaptions(deviceCaps, photoIds, (id) => controller.textFor(id))
+
   const page = controller.pageStatus()
 
   // Leaving with unsynced captions must warn (they ARE still on the device,
@@ -184,6 +244,16 @@ export function PackCaptionProvider({
   const submit = useCallback(() => {
     // Duplicate-tap guard: ref flips synchronously, state drives the UI.
     if (submittingRef.current) return
+    // SUBMIT GUARD (30 Nov 2026): never submit past a capture caption still
+    // on this device that the inspector has not decided about. Recomputed at
+    // tap time against the editor's live text.
+    if (
+      unresolvedDeviceCaptions(deviceCaps, Object.keys(serverNotes), (id) => controller.textFor(id))
+        .length > 0
+    ) {
+      setSubmitError(DEVICE_CAPTIONS_BLOCK_MESSAGE)
+      return
+    }
     submittingRef.current = true
     setSubmitting(true)
     setSubmitError(null)
@@ -231,7 +301,7 @@ export function PackCaptionProvider({
         setSubmitting(false)
       }
     })()
-  }, [controller, packId, propertyId, router])
+  }, [controller, packId, propertyId, router, deviceCaps, serverNotes])
 
   const value: EditorCtx = {
     textFor: (id) => controller.textFor(id),
@@ -255,7 +325,10 @@ export function PackCaptionProvider({
           ? `Removed photo (${o.photoId}): ${o.text || '(blank)'}`
           : `Other copy on this device (${o.photoId}): ${o.text || '(blank)'}`,
       )
-      const text = [...current, ...removed].join('\n')
+      const onDevice = deviceCaptions.map(
+        (d) => `Capture caption on this device (${d.photoId}): ${d.text || '(blank)'}`,
+      )
+      const text = [...current, ...removed, ...onDevice].join('\n')
       void copyTextWithFallback(
         text,
         typeof navigator === 'undefined' ? null : navigator.clipboard,
@@ -270,6 +343,28 @@ export function PackCaptionProvider({
     submitting,
     submitError,
     submitConflict,
+    deviceCaptions,
+    photoNumber: (id) => photoIds.indexOf(id) + 1,
+    // EXPLICIT inspector choice: put the device caption into the editor (the
+    // normal device-durable autosave + submit gate take over). The capture
+    // copy is removed only once the editor's own device journal holds it.
+    applyDeviceCaption: (id) => {
+      const cap = deviceCaps.get(id)
+      if (!cap || !cap.verified) return
+      if (!controller.edit(id, cap.text)) return // frozen while submitting
+      if (controller.pageStatus().deviceDurable) {
+        clearNoteShadowIfIdentity(packId, id, cap.editId)
+        readDeviceCaps()
+      }
+    },
+    // EXPLICIT inspector choice (confirmed in the UI): keep the report's
+    // caption and remove exactly this capture copy from the device.
+    removeDeviceCaption: (id) => {
+      const cap = deviceCaps.get(id)
+      if (!cap || submittingRef.current) return
+      clearNoteShadowIfIdentity(packId, id, cap.editId)
+      readDeviceCaps()
+    },
   }
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
@@ -453,6 +548,7 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
     packId,
     orphans,
     discardOrphans,
+    deviceCaptions,
   } = useEditor()
   const orphanIds = Object.keys(orphans)
   // The device photo queue gate this page had before (via PackSubmitButton)
@@ -460,10 +556,13 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
   // The finalize RPC re-proves all of it server-side regardless.
   const queue = usePackQueue(packId)
   const queueBlocked = queue.summary.blocking || queue.storageError !== null
-  const blocked = page.blocking || queueBlocked || submitting
+  const deviceBlocked = deviceCaptions.length > 0
+  const blocked = page.blocking || queueBlocked || deviceBlocked || submitting
   const reason = submitting
     ? 'Submitting…'
-    : page.conflicts > 0
+    : deviceBlocked
+      ? DEVICE_CAPTIONS_BLOCK_MESSAGE
+      : page.conflicts > 0
       ? 'Some captions were changed on another device — choose a version for each highlighted photo.'
       : page.failed > 0
       ? 'Some captions could not be saved. Check your connection, then tap Retry saving.'
@@ -474,6 +573,7 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
           : undefined
   return (
     <div className="flex flex-col gap-2">
+      {deviceBlocked && !submitting ? <DeviceCaptionDecisions /> : null}
       {submitError ? (
         <p
           role="alert"
@@ -603,6 +703,68 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
 }
 
 /**
+ * SUBMIT GUARD UI (30 Nov 2026): every capture caption still on this device
+ * that differs from the report's caption, with an explicit choice each.
+ * Verified captions can be used; unverified ones are shown, never applied.
+ */
+function DeviceCaptionDecisions() {
+  const { deviceCaptions, photoNumber, applyDeviceCaption, removeDeviceCaption } = useEditor()
+  return (
+    <div role="status" className="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+      <p className="font-semibold">
+        {deviceCaptions.length} caption{deviceCaptions.length === 1 ? '' : 's'} typed on the capture
+        screen {deviceCaptions.length === 1 ? 'is' : 'are'} still on this phone and{' '}
+        {deviceCaptions.length === 1 ? 'differs' : 'differ'} from the report. Choose for each:
+      </p>
+      <ul className="mt-2 space-y-2">
+        {deviceCaptions.map((d) => (
+          <li key={d.photoId} className="rounded border border-amber-200 bg-white p-2 break-words">
+            <p className="font-medium text-slate-800">Photo {photoNumber(d.photoId)}</p>
+            <p className="mt-0.5">
+              <span className="font-medium">On this phone:</span> {d.text || <em>(blank)</em>}
+            </p>
+            <p className="mt-0.5">
+              <span className="font-medium">In the report:</span> {d.current || <em>(blank)</em>}
+            </p>
+            {!d.verified ? (
+              <p className="mt-0.5 text-amber-800">
+                Not applied automatically: {unverifiedReasonText(d.reason)}. Copy it into the caption
+                above yourself if it is right.
+              </p>
+            ) : null}
+            <div className="mt-2 flex flex-wrap gap-2">
+              {d.verified ? (
+                <button
+                  type="button"
+                  onClick={() => applyDeviceCaption(d.photoId)}
+                  className="min-h-10 rounded border border-emerald-400 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-900"
+                >
+                  Use the caption from this phone
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  const ok =
+                    typeof window === 'undefined' ||
+                    window.confirm(
+                      'Keep the report caption and remove the other caption from this phone? This cannot be undone.',
+                    )
+                  if (ok) removeDeviceCaption(d.photoId)
+                }}
+                className="min-h-10 rounded border border-amber-400 bg-white px-3 py-1.5 font-medium"
+              >
+                Keep the report caption
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+/**
  * SUBMITTED-PACK RECOVERY (rev 5). Mounted on the report of a SUBMITTED
  * (immutable, read-only) pack. Compares this device's leftover caption drafts
  * with the FINAL server captions: proven-identical drafts are cleared (the
@@ -623,7 +785,12 @@ export function SubmittedCaptionRecovery({
   const manifestKey = captionManifestKey(serverNotes)
   useEffect(() => {
     // Device storage exists only in the browser: read it after mount.
-    const found = applySubmittedRecovery(packId, serverNotes)
+    // Report-page drafts AND capture-screen captions (30 Nov 2026) left on
+    // this device: only proven-identical copies are cleared.
+    const found = [
+      ...applySubmittedRecovery(packId, serverNotes),
+      ...applySubmittedCaptureRecovery(packId, serverNotes),
+    ]
     queueMicrotask(() => setItems(found))
     // serverNotes is captured through its content key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
