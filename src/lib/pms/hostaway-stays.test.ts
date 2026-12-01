@@ -11,15 +11,17 @@ const P = {
   bl91: '00000000-0000-4000-8000-000000000091',
   bv91: '00000000-0000-4000-8000-000000000191',
   bl12: '00000000-0000-4000-8000-000000000012',
+  bl14: '00000000-0000-4000-8000-000000000014',
   villa: '00000000-0000-4000-8000-000000000777',
 }
 // Two multi-unit listings (BL and BV) that both contain a unit labelled "91".
 const BL = '5001', BV = '5002', VILLA = '5003', LONDON = '5004', UNMAPPED = '5999'
-const BL91 = '9101', BV91 = '9201', BL12 = '9112', BL_RETIRED = '9100', BL_UNMAPPED_UNIT = '9199'
+const BL91 = '9101', BV91 = '9201', BL12 = '9112', BL14 = '9114', BL_RETIRED = '9100', BL_UNMAPPED_UNIT = '9199'
 
 const register: PhysicalIdentity[] = [
   { listingId: BL, unitId: BL91, propertyId: P.bl91, status: 'active' },
   { listingId: BL, unitId: BL12, propertyId: P.bl12, status: 'active' },
+  { listingId: BL, unitId: BL14, propertyId: P.bl14, status: 'active' },
   { listingId: BL, unitId: BL_RETIRED, propertyId: P.bl91, status: 'retired' },
   { listingId: BV, unitId: BV91, propertyId: P.bv91, status: 'active' },
   { listingId: VILLA, unitId: null, propertyId: P.villa, status: 'active' },
@@ -80,12 +82,10 @@ describe('physical identity', () => {
   it('treats a multi-unit stay without an allocated unit as an exception and never guesses a unit', () => {
     const none = res({ reservationUnit: undefined })
     const empty = res({ reservationUnit: [] })
-    const two = res({ reservationUnit: [{ listingUnitId: BL91 }, { listingUnitId: BL12 }] })
-    const { stays, turnovers } = run([none, empty, two])
+    const { stays, turnovers } = run([none, empty])
     for (const r of [none, empty]) {
-      expect(stayOf(stays, r.id)).toMatchObject({ decision: 'exception', reasons: ['unallocated_multi_unit'], unitId: null, propertyId: null, turnoverKey: null })
+      expect(stayOf(stays, r.id)).toMatchObject({ decision: 'exception', reasons: ['unallocated_multi_unit'], unitId: null, propertyId: null, turnoverKey: null, schedulable: false })
     }
-    expect(stayOf(stays, two.id)).toMatchObject({ decision: 'exception', reasons: ['multiple_units_allocated'], unitId: null, turnoverKey: null })
     expect(turnovers).toEqual([])
   })
 
@@ -170,8 +170,8 @@ describe('changeovers', () => {
     expect(by(c)).toMatchObject({ changeover: 'none_known', nextArrival: null, gapNights: null })
     expect(by(other)).toMatchObject({ changeover: 'none_known', nextArrival: null })
     // Checkout and next arrival are separate facts with their own times.
-    expect(by(a).checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: '2026-12-05T08:00:00.000Z' })
-    expect(by(a).nextArrival?.arrival).toEqual({ localDate: '2026-12-05', localHour: 15, hourSource: 'listing_default', utc: '2026-12-05T13:00:00.000Z' })
+    expect(by(a).checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: '2026-12-05T08:00:00.000Z', issues: [] })
+    expect(by(a).nextArrival?.arrival).toEqual({ localDate: '2026-12-05', localHour: 15, hourSource: 'listing_default', utc: '2026-12-05T13:00:00.000Z', issues: [] })
   })
 
   it('flags overlapping stays at one apartment instead of choosing one', () => {
@@ -206,7 +206,7 @@ describe('time semantics', () => {
     expect(localHourToUtc('2026-03-29', 1, 'Europe/London')).toEqual({ utc: null, note: 'nonexistent_local_time' })
     expect(localHourToUtc('2026-10-25', 1, 'Europe/London')).toEqual({ utc: '2026-10-25T00:00:00.000Z', note: 'ambiguous_local_time' })
     const { stays } = run([res({ listingMapId: LONDON, reservationUnit: null, arrivalDate: '2026-03-27', departureDate: '2026-03-29', checkOutTime: 1 })])
-    expect(stays[0].checkout).toMatchObject({ localHour: 1, hourSource: 'reservation', utc: null })
+    expect(stays[0].checkout).toMatchObject({ localHour: 1, hourSource: 'reservation', utc: null, issues: ['nonexistent_local_time'] })
     expect(stays[0].reasons).toContain('nonexistent_local_time')
   })
 
@@ -216,7 +216,7 @@ describe('time semantics', () => {
     const s = run([r]).stays[0]
     expect(s.providerUpdatedAt).toBe('2026-12-04T22:30:00Z')
     expect(s.providerInsertedAt).toBe('2026-11-20T23:59:59Z')
-    expect(s.checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: '2026-12-05T08:00:00.000Z' })
+    expect(s.checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: '2026-12-05T08:00:00.000Z', issues: [] })
   })
 
   it('prefers a reservation-specific hour over the listing default and records the source', () => {
@@ -229,14 +229,15 @@ describe('time semantics', () => {
     const noZone = [{ listingId: BL, timeZoneName: 'Not/AZone', checkInTimeStart: 15, checkOutTime: 10 }]
     const s1 = run([res()], { listings: noZone }).stays[0]
     expect(s1.timeZone).toBeNull()
-    expect(s1.checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: null })
+    expect(s1.checkout).toEqual({ localDate: '2026-12-05', localHour: 10, hourSource: 'listing_default', utc: null, issues: ['time_zone_unknown'] })
     expect(s1.reasons).toContain('time_zone_unknown')
     expect(s1.decision).toBe('candidate')
+    expect(s1.schedulable).toBe(false)
 
     const noHours = [{ listingId: BL, timeZoneName: 'Africa/Johannesburg' }]
     const s2 = run([res({ checkOutTime: '10am' })], { listings: noHours }).stays[0]
-    expect(s2.checkout).toEqual({ localDate: '2026-12-05', localHour: null, hourSource: null, utc: null })
-    expect(s2.reasons).toEqual(expect.arrayContaining(['checkout_hour_unknown', 'arrival_hour_unknown', 'invalid_provider_hour']))
+    expect(s2.checkout).toEqual({ localDate: '2026-12-05', localHour: null, hourSource: null, utc: null, issues: ['invalid_provider_hour'] })
+    expect(s2.reasons).toEqual(expect.arrayContaining(['arrival_hour_unknown', 'invalid_provider_hour']))
   })
 })
 
@@ -331,5 +332,193 @@ describe('idempotent, stable identities', () => {
     const { turnovers } = run([res({ id: 83001 }), res({ id: 83002, arrivalDate: '2026-12-08', departureDate: '2026-12-10' })])
     expect(new Set(turnovers.map(t => t.turnoverKey)).size).toBe(2)
     expect(new Set(turnovers.map(t => t.propertyId))).toEqual(new Set([P.bl91]))
+  })
+})
+
+describe('multi-unit reservations (lead review blocker)', () => {
+  const two = (over: Record<string, unknown> = {}) => res({ reservationUnit: [{ listingUnitId: BL91 }, { listingUnitId: BL12 }], ...over })
+  const staysOf = (stays: NormalisedStay[], id: unknown) => stays.filter(s => s.reservationId === String(id))
+
+  it('expands a two-unit booking into one stay and one turnover per physical apartment', () => {
+    const r = two()
+    const { stays, turnovers } = run([r])
+    const mine = staysOf(stays, r.id)
+    expect(mine.map(s => [s.unitId, s.propertyId, s.decision, s.schedulable])).toEqual([
+      [BL91, P.bl91, 'candidate', true], [BL12, P.bl12, 'candidate', true],
+    ])
+    expect(new Set(mine.map(s => s.reservationKey)).size).toBe(1)
+    expect(mine.map(s => s.turnoverKey)).toEqual([
+      `hostaway/${COMPANY}/${CONNECTION}/r${r.id}/l${BL}/u${BL91}`,
+      `hostaway/${COMPANY}/${CONNECTION}/r${r.id}/l${BL}/u${BL12}`,
+    ])
+    expect(turnovers.map(t => t.propertyId).sort()).toEqual([P.bl12, P.bl91].sort())
+    expect(new Set(turnovers.map(t => t.turnoverKey)).size).toBe(2)
+  })
+
+  it('keeps partially mapped units visible instead of discarding them', () => {
+    const r = res({ reservationUnit: [{ listingUnitId: BL91 }, { listingUnitId: BL_UNMAPPED_UNIT }, { listingUnitId: BL_RETIRED }] })
+    const { stays, turnovers } = run([r])
+    const mine = staysOf(stays, r.id)
+    expect(mine.map(s => [s.unitId, s.decision])).toEqual([
+      [BL_RETIRED, 'exception'], [BL91, 'candidate'], [BL_UNMAPPED_UNIT, 'exception'],
+    ])
+    expect(mine.find(s => s.unitId === BL_RETIRED)!.reasons).toContain('retired_identity')
+    expect(mine.find(s => s.unitId === BL_UNMAPPED_UNIT)!.reasons).toContain('unmapped_unit')
+    for (const s of mine) expect(s.reasons).toContain('partially_mapped_reservation')
+    expect(turnovers.map(t => t.unitId)).toEqual([BL91])
+  })
+
+  it('does not create duplicate stays when reservationUnit or the provider row repeats', () => {
+    const r = res({ reservationUnit: [{ listingUnitId: BL91 }, { listingUnitId: BL12 }, { listingUnitId: BL91 }] })
+    const { stays, turnovers, rejected } = run([r, { ...r }])
+    expect(staysOf(stays, r.id).map(s => s.unitId)).toEqual([BL91, BL12])
+    expect(turnovers).toHaveLength(2)
+    expect(rejected).toEqual([])
+  })
+
+  it('tracks a unit move inside a multi-unit booking by stable physical keys', () => {
+    const id = nextId++
+    const before = run([two({ id })]).stays
+    const after = run([res({ id, reservationUnit: [{ listingUnitId: BL91 }, { listingUnitId: BL14 }], updatedOn: '2026-11-03 08:00:00' })]).stays
+    const keys = (list: NormalisedStay[]) => list.map(s => s.turnoverKey)
+    expect(keys(after).filter(k => keys(before).includes(k))).toEqual([`hostaway/${COMPANY}/${CONNECTION}/r${id}/l${BL}/u${BL91}`])
+    expect(keys(after)).toContain(`hostaway/${COMPANY}/${CONNECTION}/r${id}/l${BL}/u${BL14}`)
+    expect(keys(after)).not.toContain(`hostaway/${COMPANY}/${CONNECTION}/r${id}/l${BL}/u${BL12}`)
+    expect(new Set([...before, ...after].map(s => s.reservationKey)).size).toBe(1)
+  })
+
+  it('pairs each apartment of a multi-unit booking with its own next arrival', () => {
+    const group = two({ arrivalDate: '2026-12-01', departureDate: '2026-12-05' })
+    const next91 = res({ arrivalDate: '2026-12-05', departureDate: '2026-12-07' })
+    const next12 = res({ reservationUnit: [{ listingUnitId: BL12 }], arrivalDate: '2026-12-08', departureDate: '2026-12-10' })
+    const { turnovers } = run([group, next91, next12])
+    const mine = turnovers.filter(t => t.reservationKey.endsWith(`r${group.id}`))
+    const of = (unit: string) => mine.find(t => t.unitId === unit)!
+    expect(of(BL91)).toMatchObject({ changeover: 'same_day', gapNights: 0 })
+    expect(of(BL91).nextArrival?.reservationKey).toMatch(new RegExp(`r${next91.id}$`))
+    expect(of(BL12)).toMatchObject({ changeover: 'gap', gapNights: 3 })
+    expect(of(BL12).nextArrival?.reservationKey).toMatch(new RegExp(`r${next12.id}$`))
+  })
+
+  it('applies reservation status to every unit and keeps unallocated multi-unit bookings as one exception', () => {
+    const cancelled = two({ status: 'cancelled' })
+    const unallocated = res({ reservationUnit: [] })
+    const { stays, turnovers } = run([cancelled, unallocated])
+    expect(staysOf(stays, cancelled.id).map(s => [s.unitId, s.decision, s.reasons])).toEqual([
+      [BL91, 'excluded', ['cancelled']], [BL12, 'excluded', ['cancelled']],
+    ])
+    expect(staysOf(stays, unallocated.id)).toHaveLength(1)
+    expect(turnovers).toEqual([])
+  })
+})
+
+describe('scheduling eligibility gate', () => {
+  it('marks a fully known checkout as schedulable', () => {
+    const { turnovers } = run([res()])
+    expect(turnovers[0]).toMatchObject({ schedulable: true, scheduleBlockers: [] })
+  })
+
+  it('never falls back to the listing default when the explicit reservation hour is invalid', () => {
+    for (const bad of ['10am', 10.5, 24, -1]) {
+      const { stays, turnovers } = run([res({ checkOutTime: bad })])
+      expect(stays[0].checkout).toEqual({ localDate: '2026-12-05', localHour: null, hourSource: null, utc: null, issues: ['invalid_provider_hour'] })
+      expect(turnovers[0]).toMatchObject({ schedulable: false, scheduleBlockers: ['invalid_provider_hour'] })
+    }
+  })
+
+  it('blocks scheduling when the time zone or checkout hour is unknown', () => {
+    const noZone = run([res()], { listings: [{ listingId: BL, checkOutTime: 10, checkInTimeStart: 15 }] }).turnovers[0]
+    expect(noZone).toMatchObject({ schedulable: false, scheduleBlockers: ['time_zone_unknown'] })
+    const noHour = run([res()], { listings: [{ listingId: BL, timeZoneName: 'Africa/Johannesburg' }] }).turnovers[0]
+    expect(noHour).toMatchObject({ schedulable: false, scheduleBlockers: ['hour_unknown'] })
+  })
+
+  it('blocks scheduling for DST-ambiguous or nonexistent checkout times', () => {
+    const london = (over: Record<string, unknown>) => res({ listingMapId: LONDON, reservationUnit: null, ...over })
+    const ambiguous = run([london({ arrivalDate: '2026-10-23', departureDate: '2026-10-25', checkOutTime: 1 })]).turnovers[0]
+    expect(ambiguous).toMatchObject({ schedulable: false, scheduleBlockers: ['ambiguous_local_time'] })
+    expect(ambiguous.checkout.utc).toBe('2026-10-25T00:00:00.000Z')
+    const gap = run([london({ arrivalDate: '2026-03-27', departureDate: '2026-03-29', checkOutTime: 1 })]).turnovers[0]
+    expect(gap).toMatchObject({ schedulable: false, scheduleBlockers: ['nonexistent_local_time'] })
+  })
+
+  it('only gates on the checkout: an arrival-hour problem does not block the checkout', () => {
+    const t = run([res({ checkInTime: 'late' })]).turnovers[0]
+    expect(t.schedulable).toBe(true)
+    expect(t.reasons).toContain('invalid_provider_hour')
+  })
+
+  it('is never schedulable for excluded or exception stays', () => {
+    const { stays } = run([res({ status: 'pending' }), res({ reservationUnit: [{ listingUnitId: BL_UNMAPPED_UNIT }] })])
+    expect(stays.map(s => s.schedulable)).toEqual([false, false])
+  })
+})
+
+describe('unconfirmed next occupancy', () => {
+  it('flags a pending arrival that comes before the next confirmed arrival, without treating it as confirmed', () => {
+    const out = res({ arrivalDate: '2026-12-01', departureDate: '2026-12-05' })
+    const pending = res({ status: 'pending', arrivalDate: '2026-12-05', departureDate: '2026-12-07' })
+    const confirmed = res({ arrivalDate: '2026-12-09', departureDate: '2026-12-11' })
+    const t = run([out, pending, confirmed]).turnovers.find(x => x.reservationKey.endsWith(`r${out.id}`))!
+    expect(t.nextArrival?.reservationKey).toMatch(new RegExp(`r${confirmed.id}$`))
+    expect(t).toMatchObject({ changeover: 'gap', gapNights: 4, flags: ['next_occupancy_needs_review'] })
+  })
+
+  it('flags a pending-only next occupancy and keeps the checkout as work', () => {
+    const out = res({ arrivalDate: '2026-12-01', departureDate: '2026-12-05' })
+    const awaiting = res({ status: 'awaitingPayment', arrivalDate: '2026-12-05', departureDate: '2026-12-06' })
+    const { turnovers } = run([out, awaiting])
+    expect(turnovers).toHaveLength(1)
+    expect(turnovers[0]).toMatchObject({ changeover: 'none_known', nextArrival: null, flags: ['next_occupancy_needs_review'] })
+  })
+
+  it('does not flag an unconfirmed stay after the next confirmed arrival or at another apartment', () => {
+    const out = res({ arrivalDate: '2026-12-01', departureDate: '2026-12-05' })
+    const confirmed = res({ arrivalDate: '2026-12-06', departureDate: '2026-12-08' })
+    const laterPending = res({ status: 'pending', arrivalDate: '2026-12-10', departureDate: '2026-12-12' })
+    const elsewhere = res({ status: 'pending', listingMapId: BV, reservationUnit: [{ listingUnitId: BV91 }], arrivalDate: '2026-12-05', departureDate: '2026-12-06' })
+    const t = run([out, confirmed, laterPending, elsewhere]).turnovers.find(x => x.reservationKey.endsWith(`r${out.id}`))!
+    expect(t.flags).toEqual([])
+  })
+})
+
+describe('register: one active identity per apartment', () => {
+  it('fails closed when two active identities map to the same apartment, across listings', () => {
+    const clash = [...register, { listingId: BV, unitId: '9202', propertyId: P.bl91, status: 'active' as const }]
+    const a = res({ reservationUnit: [{ listingUnitId: BL91 }] })
+    const b = res({ listingMapId: BV, reservationUnit: [{ listingUnitId: '9202' }] })
+    const ok = res({ reservationUnit: [{ listingUnitId: BL12 }] })
+    const { stays, turnovers } = run([a, b, ok], { register: clash })
+    expect(stayOf(stays, a.id)).toMatchObject({ decision: 'exception', propertyId: null, reasons: ['identity_register_conflict'] })
+    expect(stayOf(stays, b.id)).toMatchObject({ decision: 'exception', propertyId: null, reasons: ['identity_register_conflict'] })
+    expect(turnovers.map(t => t.propertyId)).toEqual([P.bl12])
+  })
+
+  it('also catches a case-variant of the same property UUID', () => {
+    const clash = [...register, { listingId: BV, unitId: '9202', propertyId: P.bl91.toUpperCase(), status: 'active' as const }]
+    expect(run([res()], { register: clash }).stays[0].reasons).toEqual(['identity_register_conflict'])
+  })
+
+  it('allows retired historical identities to point at the same apartment as its active identity', () => {
+    // The fixture register already has BL_RETIRED (retired) and BL91 (active) on the same apartment.
+    expect(run([res()]).stays[0]).toMatchObject({ decision: 'candidate', propertyId: P.bl91 })
+  })
+})
+
+describe('extension heuristic (informational)', () => {
+  it('compares the booking date in listing-local time, not UTC', () => {
+    // 23:30 UTC on 30 Nov is 01:30 on 1 Dec in Johannesburg, the outgoing stay's arrival day.
+    const a = res({ arrivalDate: '2026-12-01', departureDate: '2026-12-05', insertedOn: '2026-10-01 09:00:00' })
+    const next = res({ arrivalDate: '2026-12-05', departureDate: '2026-12-08', insertedOn: '2026-11-30 23:30:00' })
+    const t = run([a, next]).turnovers.find(x => x.reservationKey.endsWith(`r${a.id}`))!
+    expect(t.flags).toEqual(['possible_extension_verify_occupancy'])
+    expect(t.schedulable).toBe(true) // informational only; it never blocks or decides
+  })
+
+  it('does not raise the heuristic when the listing time zone is unknown', () => {
+    const a = res({ arrivalDate: '2026-12-01', departureDate: '2026-12-05' })
+    const next = res({ arrivalDate: '2026-12-05', departureDate: '2026-12-08', insertedOn: '2026-12-03 09:00:00' })
+    const t = run([a, next], { listings: [] }).turnovers.find(x => x.reservationKey.endsWith(`r${a.id}`))!
+    expect(t.flags).toEqual([])
   })
 })

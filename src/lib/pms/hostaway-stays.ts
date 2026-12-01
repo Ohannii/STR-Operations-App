@@ -7,11 +7,18 @@
 // allow-list of fields is parsed). Started/submitted pack evidence is out of
 // scope here: callers reconcile against live work; this function never mutates it.
 //
+// One provider reservation may allocate several physical units. It is expanded
+// into one unit-scoped stay (and, when mapped, one turnover candidate) per unit,
+// all sharing the reservation's stable reservationKey.
+//
 // Provider semantics (see docs/HOSTAWAY_STAYS_NORMALISER.md for open questions):
 // - arrivalDate / departureDate are calendar dates at the listing.
 // - checkInTime / checkOutTime hours (reservation or listing default) are read as
 //   listing-local hours, converted with the listing's IANA time zone.
 // - insertedOn / updatedOn are UTC timestamps ("YYYY-MM-DD HH:mm:ss").
+//
+// Automation gate: future code may schedule work automatically only when a
+// turnover's `schedulable` is true. Everything else needs a person.
 
 export type HostawayContext = { companyId: string; connectionId: string }
 
@@ -35,26 +42,34 @@ export type ListingTimeInfo = {
 export type StatusExclusion = 'cancelled' | 'owner_stay' | 'inquiry' | 'declined' | 'expired' | 'status_needs_review'
 export type AllocationException =
   | 'unmapped_listing' | 'unmapped_unit' | 'retired_identity' | 'unallocated_multi_unit'
-  | 'multiple_units_allocated' | 'unit_on_single_apartment_listing' | 'identity_register_conflict'
+  | 'unit_on_single_apartment_listing' | 'identity_register_conflict'
+/** Informational: another unit of the same reservation has an allocation exception. */
+export type SiblingNotice = 'partially_mapped_reservation'
 export type TimeFlag =
   | 'time_zone_unknown' | 'arrival_hour_unknown' | 'checkout_hour_unknown'
   | 'invalid_provider_hour' | 'ambiguous_local_time' | 'nonexistent_local_time'
-export type StayReason = StatusExclusion | AllocationException | TimeFlag
+export type StayReason = StatusExclusion | AllocationException | SiblingNotice | TimeFlag
+
+/** Why one moment (arrival or checkout) cannot be placed on the clock automatically. */
+export type MomentIssue = 'time_zone_unknown' | 'hour_unknown' | 'invalid_provider_hour' | 'ambiguous_local_time' | 'nonexistent_local_time'
 
 export type StayMoment = {
   /** Calendar date at the listing, as supplied by the provider. */
   localDate: string
+  /** null when unknown or when the provider supplied an invalid explicit hour (never replaced by a default). */
   localHour: number | null
   hourSource: 'reservation' | 'listing_default' | null
   /** ISO UTC instant; null unless time zone and hour are known and the local time exists. */
   utc: string | null
+  /** Empty only when the moment is unambiguous and safe for automated scheduling. */
+  issues: MomentIssue[]
 }
 
 export type NormalisedStay = {
   provider: 'hostaway'
-  /** Stable across date and unit changes: company + connection + reservation. */
+  /** Stable across date and unit changes: company + connection + reservation. Shared by all units of a reservation. */
   reservationKey: string
-  /** Stable physical stay identity; null while no physical unit can be identified. */
+  /** Stable physical stay identity (+ listing + unit); null while no physical unit can be identified. */
   turnoverKey: string | null
   companyId: string
   connectionId: string
@@ -64,6 +79,8 @@ export type NormalisedStay = {
   propertyId: string | null
   providerStatus: string
   decision: 'candidate' | 'excluded' | 'exception'
+  /** True only for a mapped candidate whose checkout moment has no issues. */
+  schedulable: boolean
   reasons: StayReason[]
   timeZone: string | null
   arrival: StayMoment
@@ -79,7 +96,13 @@ export type RejectionReason =
 /** A provider row that could not be normalised. Carries no provider data. */
 export type RejectedReservation = { index: number; reservationId: string | null; reason: RejectionReason }
 
-export type TurnoverFlag = 'overlapping_stay' | 'possible_extension_verify_occupancy' | 'next_occupancy_is_owner_stay'
+/**
+ * `possible_extension_verify_occupancy` is informational only (an unmeasured heuristic);
+ * it must not drive decisions until it has been measured in shadow mode.
+ */
+export type TurnoverFlag =
+  | 'overlapping_stay' | 'possible_extension_verify_occupancy'
+  | 'next_occupancy_is_owner_stay' | 'next_occupancy_needs_review'
 
 export type TurnoverCandidate = {
   turnoverKey: string
@@ -89,7 +112,10 @@ export type TurnoverCandidate = {
   unitId: string | null
   timeZone: string | null
   checkout: StayMoment
-  /** Next incoming guest stay at the same apartment within the supplied page; a separate fact. */
+  /** Automation gate: false means a person must confirm the checkout time first. */
+  schedulable: boolean
+  scheduleBlockers: MomentIssue[]
+  /** Next confirmed guest stay at the same apartment within the supplied page; a separate fact. */
   nextArrival: { reservationKey: string; turnoverKey: string; arrival: StayMoment } | null
   changeover: 'same_day' | 'gap' | 'overlap' | 'none_known'
   gapNights: number | null
@@ -161,11 +187,19 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
   }
   return f
 }
-function offsetMs(timeZone: string, utcMs: number): number {
+function wallClock(timeZone: string, utcMs: number) {
   const parts = formatter(timeZone).formatToParts(new Date(utcMs))
   const get = (type: string) => Number(parts.find(p => p.type === type)?.value)
-  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'))
-  return asUtc - Math.floor(utcMs / 1000) * 1000
+  return { y: get('year'), m: get('month'), d: get('day'), h: get('hour') % 24, min: get('minute'), s: get('second') }
+}
+function offsetMs(timeZone: string, utcMs: number): number {
+  const w = wallClock(timeZone, utcMs)
+  return Date.UTC(w.y, w.m - 1, w.d, w.h, w.min, w.s) - Math.floor(utcMs / 1000) * 1000
+}
+/** Listing-local calendar date of a UTC instant. */
+export function utcToLocalDate(iso: string, timeZone: string): string {
+  const w = wallClock(timeZone, Date.parse(iso))
+  return `${String(w.y).padStart(4, '0')}-${String(w.m).padStart(2, '0')}-${String(w.d).padStart(2, '0')}`
 }
 
 /** Converts a listing-local wall-clock hour to UTC, reporting DST gaps and overlaps. */
@@ -180,7 +214,7 @@ export function localHourToUtc(date: string, localHour: number, timeZone: string
   }
   const sorted = [...found].sort((a, b) => a - b)
   if (sorted.length === 0) return { utc: null, note: 'nonexistent_local_time' }
-  // Ambiguous (clocks going back): report it and use the earlier instant.
+  // Ambiguous (clocks going back): report it and show the earlier instant; it still blocks scheduling.
   return { utc: new Date(sorted[0]).toISOString(), note: sorted.length > 1 ? 'ambiguous_local_time' : null }
 }
 
@@ -208,7 +242,7 @@ function parseRow(row: unknown, index: number): Parsed | RejectedReservation {
     for (const item of r.reservationUnit) {
       const unit = item && typeof item === 'object' ? hostawayId((item as Record<string, unknown>).listingUnitId) : null
       if (!unit) return reject('invalid_unit_allocation')
-      if (!units.includes(unit)) units.push(unit)
+      if (!units.includes(unit)) units.push(unit) // a repeated unit ID is one physical unit
     }
   }
   return {
@@ -235,14 +269,18 @@ function dedupe(rows: Parsed[], rejected: RejectedReservation[]): Parsed[] {
   return kept
 }
 
-type RegisterIndex = Map<string, { single: PhysicalIdentity | null; units: Map<string, PhysicalIdentity>; conflict: boolean }>
+type RegisterEntry = PhysicalIdentity & { conflict: boolean }
+type RegisterListing = { single: RegisterEntry | null; units: Map<string, RegisterEntry>; conflict: boolean }
+type RegisterIndex = Map<string, RegisterListing>
 
 function indexRegister(register: readonly PhysicalIdentity[]): RegisterIndex | null {
   const index: RegisterIndex = new Map()
-  for (const entry of register) {
-    if (!entry || !hostawayId(entry.listingId) || (entry.unitId !== null && !hostawayId(entry.unitId))
-      || typeof entry.propertyId !== 'string' || !UUID.test(entry.propertyId)
-      || (entry.status !== 'active' && entry.status !== 'retired')) return null
+  const activeByProperty = new Map<string, RegisterEntry[]>()
+  for (const raw of register) {
+    if (!raw || !hostawayId(raw.listingId) || (raw.unitId !== null && !hostawayId(raw.unitId))
+      || typeof raw.propertyId !== 'string' || !UUID.test(raw.propertyId)
+      || (raw.status !== 'active' && raw.status !== 'retired')) return null
+    const entry: RegisterEntry = { ...raw, propertyId: raw.propertyId.toLowerCase(), conflict: false }
     const listing = index.get(entry.listingId) ?? { single: null, units: new Map(), conflict: false }
     if (entry.unitId === null) {
       if (listing.single) listing.conflict = true
@@ -253,44 +291,64 @@ function indexRegister(register: readonly PhysicalIdentity[]): RegisterIndex | n
     }
     if (listing.single && listing.units.size) listing.conflict = true
     index.set(entry.listingId, listing)
+    if (entry.status === 'active') activeByProperty.set(entry.propertyId, [...(activeByProperty.get(entry.propertyId) ?? []), entry])
   }
+  // One apartment may have only one active source identity (across all listings).
+  // Retired identities are historical and may point at the same apartment.
+  for (const entries of activeByProperty.values()) if (entries.length > 1) for (const e of entries) e.conflict = true
   return index
 }
 
 type Allocation = { unitId: string | null; propertyId: string | null; reason: AllocationException | null; physical: boolean }
 
-function allocate(row: Parsed, register: RegisterIndex): Allocation {
-  const unitId = row.units.length === 1 ? row.units[0] : null
-  const listing = register.get(row.listingId)
-  if (!listing) return { unitId, propertyId: null, reason: 'unmapped_listing', physical: row.units.length === 1 }
-  if (listing.conflict) return { unitId, propertyId: null, reason: 'identity_register_conflict', physical: row.units.length === 1 }
-  if (row.units.length > 1) return { unitId: null, propertyId: null, reason: 'multiple_units_allocated', physical: false }
-  if (listing.single) {
-    if (unitId) return { unitId, propertyId: null, reason: 'unit_on_single_apartment_listing', physical: true }
-    return listing.single.status === 'retired'
-      ? { unitId: null, propertyId: null, reason: 'retired_identity', physical: true }
-      : { unitId: null, propertyId: listing.single.propertyId, reason: null, physical: true }
-  }
-  if (!unitId) return { unitId: null, propertyId: null, reason: 'unallocated_multi_unit', physical: false }
-  const entry = listing.units.get(unitId)
-  if (!entry) return { unitId, propertyId: null, reason: 'unmapped_unit', physical: true }
+function resolveEntry(unitId: string | null, entry: RegisterEntry): Allocation {
   if (entry.status === 'retired') return { unitId, propertyId: null, reason: 'retired_identity', physical: true }
+  if (entry.conflict) return { unitId, propertyId: null, reason: 'identity_register_conflict', physical: true }
   return { unitId, propertyId: entry.propertyId, reason: null, physical: true }
 }
 
-function moment(date: string, provided: Hour, listingDefault: number | null, timeZone: string | null,
-  missing: TimeFlag, reasons: Set<StayReason>): StayMoment {
-  if (provided.invalid) reasons.add('invalid_provider_hour')
-  const localHour = provided.hour ?? listingDefault
-  const hourSource = provided.hour !== null ? 'reservation' : listingDefault !== null ? 'listing_default' : null
-  if (localHour === null) reasons.add(missing)
+/** One allocation per physical unit on the reservation (or one unit-less allocation). */
+function allocate(row: Parsed, register: RegisterIndex): Allocation[] {
+  const listing = register.get(row.listingId)
+  const perUnit = (reason: AllocationException): Allocation[] => row.units.length
+    ? row.units.map(unitId => ({ unitId, propertyId: null, reason, physical: true }))
+    : [{ unitId: null, propertyId: null, reason, physical: false }]
+  if (!listing) return perUnit('unmapped_listing')
+  if (listing.conflict) return perUnit('identity_register_conflict')
+  if (listing.single) {
+    return row.units.length ? perUnit('unit_on_single_apartment_listing') : [resolveEntry(null, listing.single)]
+  }
+  if (!row.units.length) return [{ unitId: null, propertyId: null, reason: 'unallocated_multi_unit', physical: false }]
+  return row.units.map(unitId => {
+    const entry = listing.units.get(unitId)
+    return entry ? resolveEntry(unitId, entry) : { unitId, propertyId: null, reason: 'unmapped_unit', physical: true }
+  })
+}
+
+function moment(date: string, provided: Hour, listingDefault: number | null, timeZone: string | null): StayMoment {
+  const issues: MomentIssue[] = []
+  if (!timeZone) issues.push('time_zone_unknown')
+  let localHour: number | null = null
+  let hourSource: StayMoment['hourSource'] = null
+  if (provided.invalid) {
+    // Fail closed: an invalid explicit reservation hour is never replaced by the listing default.
+    issues.push('invalid_provider_hour')
+  } else if (provided.hour !== null) {
+    localHour = provided.hour; hourSource = 'reservation'
+  } else if (listingDefault !== null) {
+    localHour = listingDefault; hourSource = 'listing_default'
+  } else issues.push('hour_unknown')
   let utc: string | null = null
   if (timeZone && localHour !== null) {
     const converted = localHourToUtc(date, localHour, timeZone)
     utc = converted.utc
-    if (converted.note) reasons.add(converted.note)
+    if (converted.note) issues.push(converted.note)
   }
-  return { localDate: date, localHour, hourSource, utc }
+  return { localDate: date, localHour, hourSource, utc, issues }
+}
+
+function momentReasons(m: StayMoment, which: 'arrival' | 'checkout'): TimeFlag[] {
+  return m.issues.map(i => (i === 'hour_unknown' ? (which === 'arrival' ? 'arrival_hour_unknown' : 'checkout_hour_unknown') : i))
 }
 
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000)
@@ -318,43 +376,53 @@ export function normaliseHostawayReservations(input: NormaliseInput): NormaliseR
   })
 
   const base = `hostaway/${context.companyId.toLowerCase()}/${context.connectionId.toLowerCase()}`
-  const stays: NormalisedStay[] = dedupe(parsed, rejected).map(row => {
-    const reasons = new Set<StayReason>()
+  const stays: NormalisedStay[] = dedupe(parsed, rejected).flatMap(row => {
     const status: StatusExclusion | null = INCLUDED.has(row.status) ? null : EXCLUDED[row.status] ?? 'status_needs_review'
-    if (status) reasons.add(status)
-    const allocation = allocate(row, register)
-    if (allocation.reason) reasons.add(allocation.reason)
     const times = listingTimes.get(row.listingId)
     const timeZone = times?.timeZone ?? null
-    if (!timeZone) reasons.add('time_zone_unknown')
-    const arrival = moment(row.arrivalDate, row.arrivalHour, times?.checkIn ?? null, timeZone, 'arrival_hour_unknown', reasons)
-    const checkout = moment(row.departureDate, row.checkoutHour, times?.checkOut ?? null, timeZone, 'checkout_hour_unknown', reasons)
+    const arrival = moment(row.arrivalDate, row.arrivalHour, times?.checkIn ?? null, timeZone)
+    const checkout = moment(row.departureDate, row.checkoutHour, times?.checkOut ?? null, timeZone)
     const reservationKey = `${base}/r${row.reservationId}`
-    const stay: NormalisedStay = {
-      provider: 'hostaway',
-      reservationKey,
-      turnoverKey: allocation.physical ? `${reservationKey}/l${row.listingId}/u${allocation.unitId ?? '-'}` : null,
-      companyId: context.companyId, connectionId: context.connectionId,
-      reservationId: row.reservationId, listingId: row.listingId, unitId: allocation.unitId,
-      propertyId: allocation.propertyId, providerStatus: row.status,
-      decision: status ? 'excluded' : allocation.reason ? 'exception' : 'candidate',
-      reasons: [...reasons].sort(),
-      timeZone, arrival, checkout,
-      providerInsertedAt: row.insertedAt, providerUpdatedAt: row.updatedAt,
-    }
-    return stay
-  }).sort(byKey(s => s.reservationKey))
+    const allocations = allocate(row, register)
+    const partial = allocations.some(a => a.reason) && allocations.some(a => !a.reason)
+    return allocations.map((allocation): NormalisedStay => {
+      const reasons = new Set<StayReason>([...momentReasons(arrival, 'arrival'), ...momentReasons(checkout, 'checkout')])
+      if (status) reasons.add(status)
+      if (allocation.reason) reasons.add(allocation.reason)
+      if (partial) reasons.add('partially_mapped_reservation')
+      const decision = status ? 'excluded' : allocation.reason ? 'exception' : 'candidate'
+      return {
+        provider: 'hostaway',
+        reservationKey,
+        turnoverKey: allocation.physical ? `${reservationKey}/l${row.listingId}/u${allocation.unitId ?? '-'}` : null,
+        companyId: context.companyId, connectionId: context.connectionId,
+        reservationId: row.reservationId, listingId: row.listingId, unitId: allocation.unitId,
+        propertyId: allocation.propertyId, providerStatus: row.status,
+        decision,
+        schedulable: decision === 'candidate' && checkout.issues.length === 0 && checkout.utc !== null,
+        reasons: [...reasons].sort(),
+        timeZone, arrival, checkout,
+        providerInsertedAt: row.insertedAt, providerUpdatedAt: row.updatedAt,
+      }
+    })
+  }).sort(byKey(s => `${s.reservationKey}/${s.unitId ?? ''}`))
 
   return { ok: true, stays, rejected: rejected.sort((a, b) => a.index - b.index), turnovers: buildTurnovers(stays) }
 }
 
+function push<K, V>(map: Map<K, V[]>, key: K, value: V) { map.set(key, [...(map.get(key) ?? []), value]) }
+const earliestFrom = (list: NormalisedStay[] | undefined, date: string) =>
+  (list ?? []).filter(o => o.arrival.localDate >= date).sort(byKey(o => `${o.arrival.localDate}/${o.reservationKey}`))[0]
+
 function buildTurnovers(stays: NormalisedStay[]): TurnoverCandidate[] {
   const guests = new Map<string, NormalisedStay[]>()
   const owners = new Map<string, NormalisedStay[]>()
+  const unconfirmed = new Map<string, NormalisedStay[]>()
   for (const s of stays) {
     if (!s.propertyId) continue
-    if (s.decision === 'candidate') guests.set(s.propertyId, [...(guests.get(s.propertyId) ?? []), s])
-    else if (s.providerStatus === 'ownerStay') owners.set(s.propertyId, [...(owners.get(s.propertyId) ?? []), s])
+    if (s.decision === 'candidate') push(guests, s.propertyId, s)
+    else if (s.providerStatus === 'ownerStay') push(owners, s.propertyId, s)
+    else if (s.reasons.includes('status_needs_review')) push(unconfirmed, s.propertyId, s)
   }
   const turnovers: TurnoverCandidate[] = []
   for (const [propertyId, list] of guests) {
@@ -365,19 +433,21 @@ function buildTurnovers(stays: NormalisedStay[]): TurnoverCandidate[] {
       const overlapping = others.filter(o => o.arrival.localDate < stay.checkout.localDate && stay.arrival.localDate < o.checkout.localDate)
       if (overlapping.length) flags.add('overlapping_stay')
       const next = others.find(o => o.arrival.localDate >= stay.checkout.localDate) ?? null
-      const owner = (owners.get(propertyId) ?? [])
-        .filter(o => o.arrival.localDate >= stay.checkout.localDate)
-        .sort(byKey(o => o.arrival.localDate))[0]
-      if (owner && (!next || owner.arrival.localDate <= next.arrival.localDate)) flags.add('next_occupancy_is_owner_stay')
+      const beforeNext = (o: NormalisedStay | undefined) => !!o && (!next || o.arrival.localDate <= next.arrival.localDate)
+      if (beforeNext(earliestFrom(owners.get(propertyId), stay.checkout.localDate))) flags.add('next_occupancy_is_owner_stay')
+      // A pending/awaiting-payment stay may be the real next arrival: show it, never treat it as confirmed.
+      if (beforeNext(earliestFrom(unconfirmed.get(propertyId), stay.checkout.localDate))) flags.add('next_occupancy_needs_review')
       const gapNights = next ? daysBetween(stay.checkout.localDate, next.arrival.localDate) : null
-      // Booked while the outgoing guest was already in-house and starting on their checkout day:
-      // may be an extension recorded as a new reservation. A flag for people, not a decision.
-      if (next && gapNights === 0 && next.providerInsertedAt && next.providerInsertedAt.slice(0, 10) >= stay.arrival.localDate) {
+      // Informational heuristic: a same-day next stay booked (listing-local date) on or after the
+      // outgoing stay's arrival may be an extension recorded as a new reservation. Needs shadow measurement.
+      if (next && gapNights === 0 && next.providerInsertedAt && stay.timeZone
+        && utcToLocalDate(next.providerInsertedAt, stay.timeZone) >= stay.arrival.localDate) {
         flags.add('possible_extension_verify_occupancy')
       }
       turnovers.push({
         turnoverKey: stay.turnoverKey as string, reservationKey: stay.reservationKey, propertyId,
         listingId: stay.listingId, unitId: stay.unitId, timeZone: stay.timeZone, checkout: stay.checkout,
+        schedulable: stay.schedulable, scheduleBlockers: stay.checkout.issues,
         nextArrival: next ? { reservationKey: next.reservationKey, turnoverKey: next.turnoverKey as string, arrival: next.arrival } : null,
         changeover: overlapping.length ? 'overlap' : !next ? 'none_known' : gapNights === 0 ? 'same_day' : 'gap',
         gapNights, flags: [...flags].sort(), reasons: stay.reasons,
