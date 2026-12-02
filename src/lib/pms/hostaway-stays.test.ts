@@ -286,6 +286,16 @@ describe('malformed and incomplete provider data', () => {
     expect(conflict.rejected.map(r => r.reason)).toEqual(['conflicting_duplicate', 'conflicting_duplicate'])
   })
 
+  it('rejects differing copies when one has no valid version, in either order', () => {
+    const id = nextId++
+    const dated = res({ id, status: 'cancelled' }), undated = res({ id, updatedOn: null })
+    for (const rows of [[dated, undated], [undated, dated]]) {
+      const result = run(rows)
+      expect(result.stays).toEqual([])
+      expect(result.rejected.map(r => r.reason)).toEqual(['conflicting_duplicate', 'conflicting_duplicate'])
+    }
+  })
+
   it('never copies guest, contact or payment fields into its output', () => {
     const r = res({
       guestName: 'SYNTHETIC-GUEST-NAME', guestEmail: 'synthetic@example.invalid', phone: '+00 000 SYNTHETIC',

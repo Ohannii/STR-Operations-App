@@ -254,14 +254,17 @@ function parseRow(row: unknown, index: number): Parsed | RejectedReservation {
 
 const fingerprint = (p: Parsed) => JSON.stringify({ ...p, index: 0 })
 
-/** Keeps the most recently updated copy of a reservation; equal-time conflicting copies are rejected. */
+/**
+ * Keeps the most recently updated copy of a reservation. Differing copies are rejected when they
+ * cannot be ordered: equal times, or any copy without a valid updatedOn.
+ */
 function dedupe(rows: Parsed[], rejected: RejectedReservation[]): Parsed[] {
   const groups = new Map<string, Parsed[]>()
   for (const row of rows) groups.set(row.reservationId, [...(groups.get(row.reservationId) ?? []), row])
   const kept: Parsed[] = []
   for (const group of groups.values()) {
     const latest = group.reduce((a, b) => ((b.updatedAt ?? '') > (a.updatedAt ?? '') ? b : a))
-    const rivals = group.filter(p => (p.updatedAt ?? '') === (latest.updatedAt ?? '') && fingerprint(p) !== fingerprint(latest))
+    const rivals = group.filter(p => (!p.updatedAt || p.updatedAt === latest.updatedAt) && fingerprint(p) !== fingerprint(latest))
     if (rivals.length) {
       for (const p of group) rejected.push({ index: p.index, reservationId: p.reservationId, reason: 'conflicting_duplicate' })
     } else kept.push(latest)

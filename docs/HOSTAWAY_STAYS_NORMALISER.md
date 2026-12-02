@@ -89,7 +89,7 @@ A turnover that is not schedulable is still output so it stays visible.
 | Unit on a confirmed single-apartment listing | `unit_on_single_apartment_listing` |
 | Contradictory register for a listing | `identity_register_conflict` |
 | Two **active** identities on one apartment (any listings, UUIDs compared case-insensitively) | `identity_register_conflict` on both. Retired identities may share an apartment. |
-| Repeated reservation in one response | latest `updatedOn` wins; equal-time conflicts rejected |
+| Repeated reservation in one response | latest `updatedOn` wins; differing copies with equal times, or any without a valid `updatedOn`, are rejected |
 
 ## Time handling
 
