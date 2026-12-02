@@ -304,9 +304,10 @@ export async function listQueuedIdsForPack(packId: string): Promise<string[]> {
  * readonly transaction, a cursor over the pack index, and each record is
  * projected at once onto its caption fields (queuedCaptionOf). It never
  * writes, claims, patches or deletes, never changes a record's state and
- * never starts a drain. Image Blobs stored in IndexedDB come back as lazy
- * handles: their bytes are not read here (no arrayBuffer / FileReader), and
- * the handles are dropped by the projection.
+ * never starts a drain. COST: cursor.value still materialises each whole
+ * record, including its Blob handles, before the projection drops them. This
+ * code never asks for the image bytes, but what the browser does internally
+ * is not proven: measure on real phones (docs/ANDROID_CAPTION_ACCEPTANCE.md).
  */
 export async function listQueuedCaptionsForPack(packId: string): Promise<QueuedCaption[]> {
   const work = openDb().then(

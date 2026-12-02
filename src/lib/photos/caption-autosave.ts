@@ -28,7 +28,10 @@
  *     identity (caption-drafts). This controller writes/removes only the
  *     identities it minted in its current generation; foreign records are
  *     ADOPTED (copied under a fresh identity, then compare-and-removed), so
- *     two live editors can never overwrite or clear each other's text.
+ *     two live editors can never overwrite or clear each other's text;
+ *   - OWNERSHIP (2 Dec 2026): records are stamped with the signed-in user and
+ *     company, and only that owner's records are ever adopted. Without this a
+ *     later sign-in on a shared phone autosaved someone else's text as theirs.
  */
 
 import {
@@ -45,11 +48,12 @@ import {
   entryToStored,
   mergeJournal,
   orphanToStored,
-  readJournal,
+  readOwnJournal,
   reconcileManifest,
   removeIfUnchanged,
   removedUnsynced,
   type CaptionOrphans,
+  type JournalOwner,
   type JournalRecord,
   type KV,
   resolveKeepMine,
@@ -93,6 +97,8 @@ export const CAPTION_MAX_ATTEMPTS = CAPTION_RETRY_DELAYS_MS.length + 1
 
 type Deps = {
   packId: string
+  /** The signed-in user and company: stamps and filters the device journal. */
+  owner: JournalOwner
   /**
    * Server autosave for ONE caption. Must resolve (never throw).
    * `expected` is MANDATORY (rev 4): what this client believes the server
@@ -127,6 +133,8 @@ export class CaptionAutosave {
   private drafts: CaptionDrafts = {}
   /** Unsynced text of photos no longer in the pack — never silently dropped. */
   private orphans: CaptionOrphans = {}
+  /** Photos with journal records that are not this owner's (ids only). */
+  private otherPhotoIds: ReadonlySet<string> = new Set()
   private readonly deps: Required<Omit<Deps, 'packId' | 'kv'>> & {
     packId: string
     kv: KV | null | undefined
@@ -152,6 +160,7 @@ export class CaptionAutosave {
   constructor(deps: Deps) {
     this.deps = {
       packId: deps.packId,
+      owner: deps.owner,
       save: deps.save,
       onChange: deps.onChange,
       now: deps.now ?? (() => Date.now()),
@@ -176,7 +185,9 @@ export class CaptionAutosave {
     this.disposed = false
     this.drafts = {}
     this.orphans = {}
-    this.adopt(readJournal(this.deps.packId, this.kv()), serverNotes)
+    const journal = readOwnJournal(this.deps.packId, this.deps.owner, this.kv())
+    this.otherPhotoIds = journal.otherPhotoIds
+    this.adopt(journal.own, serverNotes)
     if (dirtyIds(this.drafts).length > 0) this.scheduleFlush()
     this.deps.onChange()
   }
@@ -303,7 +314,10 @@ export class CaptionAutosave {
     // (foreign journal records): adopt those, never anything this
     // generation itself wrote.
     const newIds = Object.keys(serverNotes).filter((id) => !(id in this.drafts))
-    const foreign = readJournal(this.deps.packId, this.kv()).filter(
+    // Own records only: never another sign-in's.
+    const journal = readOwnJournal(this.deps.packId, this.deps.owner, this.kv())
+    this.otherPhotoIds = journal.otherPhotoIds
+    const foreign = journal.own.filter(
       (r) => !this.written.has(r.key) && newIds.includes(r.edit.photoId),
     )
     const newNotes: Record<string, string | null> = {}
@@ -323,6 +337,12 @@ export class CaptionAutosave {
   /** Orphaned (removed-photo) captions awaiting the inspector's decision. */
   getOrphans(): CaptionOrphans {
     return { ...this.orphans }
+  }
+
+  /** Photos for which this device holds report captions that are not this
+   *  owner's, as of the last seed/reconcile. Never their content. */
+  otherSignInPhotoIds(): ReadonlySet<string> {
+    return this.otherPhotoIds
   }
 
   /** EXPLICIT inspector action: discard the orphan backups (after copying). */
@@ -460,7 +480,7 @@ export class CaptionAutosave {
         if (e.editId === undefined) e = { ...e, editId: this.deps.newEditId() }
         want.set(
           captionEditKey(this.deps.packId, photoId, e.editId as string),
-          JSON.stringify(entryToStored(photoId, e.editId as string, e)),
+          JSON.stringify(entryToStored(photoId, e.editId as string, e, this.deps.owner)),
         )
       }
       next[photoId] = e
@@ -469,7 +489,7 @@ export class CaptionAutosave {
     for (const [editId, o] of Object.entries(this.orphans)) {
       want.set(
         captionEditKey(this.deps.packId, o.photoId, editId),
-        JSON.stringify(orphanToStored(editId, o)),
+        JSON.stringify(orphanToStored(editId, o, this.deps.owner)),
       )
     }
     if (!kv) {

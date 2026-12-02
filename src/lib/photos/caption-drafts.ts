@@ -320,6 +320,15 @@ export type CaptionOrphans = Record<string, OrphanCaption>
 
 export type CaptionStore = { entries: CaptionDrafts; orphans: CaptionOrphans }
 
+/**
+ * WHO TYPED IT (shared phones, 2 Dec 2026). The report journal used to be
+ * keyed by pack/photo/edit only, so a later sign-in on the same browser could
+ * see, discard, or even AUTOSAVE AS THEIR OWN another person's text. Every
+ * record now carries the signed-in user and company that wrote it. The owner
+ * is the TYPIST, not the photo's uploader: a manager may caption a report.
+ */
+export type JournalOwner = { userId: string; companyId: string }
+
 /** One persisted edit (the value stored under its own key). */
 export type StoredEdit = {
   v: 2
@@ -331,6 +340,9 @@ export type StoredEdit = {
   savedEditedAt: number
   conflictServer?: string | null
   orphan?: { removedAt: number; reason: OrphanReason }
+  /** Absent on records written before ownership stamping: owner unknown, so
+   *  the record is nobody's (kept, never shown, used or removed). */
+  owner?: JournalOwner
 }
 
 /** A record as read from storage: its key and EXACT stored bytes (for
@@ -354,7 +366,13 @@ function isUnsynced(e: CaptionEntry): boolean {
   return isDirty(e) || isConflict(e)
 }
 
-export function entryToStored(photoId: string, editId: string, e: CaptionEntry): StoredEdit {
+export function entryToStored(
+  photoId: string,
+  editId: string,
+  e: CaptionEntry,
+  /** null only to represent a pre-ownership record (tests). */
+  owner: JournalOwner | null,
+): StoredEdit {
   return {
     v: 2,
     photoId,
@@ -364,10 +382,15 @@ export function entryToStored(photoId: string, editId: string, e: CaptionEntry):
     savedText: e.savedText,
     savedEditedAt: e.savedEditedAt,
     ...(e.conflictServer !== undefined ? { conflictServer: e.conflictServer } : {}),
+    ...(owner ? { owner: { userId: owner.userId, companyId: owner.companyId } } : {}),
   }
 }
 
-export function orphanToStored(editId: string, o: OrphanCaption): StoredEdit {
+export function orphanToStored(
+  editId: string,
+  o: OrphanCaption,
+  owner: JournalOwner | null,
+): StoredEdit {
   return {
     v: 2,
     photoId: o.photoId,
@@ -377,6 +400,7 @@ export function orphanToStored(editId: string, o: OrphanCaption): StoredEdit {
     savedText: null,
     savedEditedAt: 0,
     orphan: { removedAt: o.removedAt, reason: o.reason },
+    ...(owner ? { owner: { userId: owner.userId, companyId: owner.companyId } } : {}),
   }
 }
 
@@ -420,13 +444,18 @@ export function parseStoredEdit(raw: string | null): StoredEdit | null {
       savedEditedAt: e.savedEditedAt,
       ...(e.conflictServer !== undefined ? { conflictServer: e.conflictServer } : {}),
       ...(orphan ? { orphan } : {}),
+      // A malformed owner is an UNKNOWN owner, never a match.
+      ...(typeof e.owner?.userId === 'string' && typeof e.owner?.companyId === 'string'
+        ? { owner: { userId: e.owner.userId, companyId: e.owner.companyId } }
+        : {}),
     }
   } catch {
     return null
   }
 }
 
-/** Every well-formed edit record of this pack on this device. */
+/** Every well-formed edit record of this pack on this device, WHOEVER wrote
+ *  it. App code must go through readOwnJournal. */
 export function readJournal(packId: string, kv: KV | null = defaultKV()): JournalRecord[] {
   if (!kv) return []
   try {
@@ -450,6 +479,35 @@ export function readJournal(packId: string, kv: KV | null = defaultKV()): Journa
   } catch {
     return []
   }
+}
+
+/** True only when the record names exactly this user and company. */
+export function ownsEdit(edit: StoredEdit, owner: JournalOwner): boolean {
+  return (
+    owner.userId.length > 0 &&
+    owner.companyId.length > 0 &&
+    edit.owner?.userId === owner.userId &&
+    edit.owner?.companyId === owner.companyId
+  )
+}
+
+/**
+ * The viewer's OWN records, plus the photo ids (never the content) of records
+ * that belong to another sign-in or predate ownership. Only `own` may be
+ * shown, adopted, autosaved, cleared or discarded.
+ */
+export function readOwnJournal(
+  packId: string,
+  owner: JournalOwner,
+  kv: KV | null = defaultKV(),
+): { own: JournalRecord[]; otherPhotoIds: Set<string> } {
+  const own: JournalRecord[] = []
+  const otherPhotoIds = new Set<string>()
+  for (const r of readJournal(packId, kv)) {
+    if (ownsEdit(r.edit, owner)) own.push(r)
+    else otherPhotoIds.add(r.edit.photoId)
+  }
+  return { own, otherPhotoIds }
 }
 
 /**
@@ -656,18 +714,22 @@ export function classifySubmittedRecords(
 }
 
 /**
- * Run the submitted-pack recovery against the device journal: clears ONLY
- * the proven-identical records (compare-and-remove) and returns what must
- * still be shown. Never touches the server.
+ * Run the submitted-pack recovery against the viewer's OWN records in the
+ * device journal: clears ONLY the proven-identical ones (compare-and-remove)
+ * and returns what must still be shown. Another sign-in's records are left
+ * byte-for-byte alone, even when identical to the server caption; only their
+ * photo ids are reported. Never touches the server.
  */
 export function applySubmittedRecovery(
   packId: string,
   serverNotes: Record<string, string | null>,
+  owner: JournalOwner,
   kv: KV | null = defaultKV(),
-): SubmittedRecoveryItem[] {
-  const { proven, items } = classifySubmittedRecords(readJournal(packId, kv), serverNotes)
+): { items: SubmittedRecoveryItem[]; otherPhotoIds: Set<string> } {
+  const { own, otherPhotoIds } = readOwnJournal(packId, owner, kv)
+  const { proven, items } = classifySubmittedRecords(own, serverNotes)
   for (const r of proven) removeIfUnchanged(kv, r.key, r.raw)
-  return items
+  return { items, otherPhotoIds }
 }
 
 /**

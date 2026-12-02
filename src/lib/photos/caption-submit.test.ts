@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { CaptionAutosave, type CaptionSaveResult } from './caption-autosave'
 import { loadPersistedStore } from './caption-drafts'
-import { memoryKV, writeJournal } from './caption-journal-test-kv'
+import { memoryKV, TEST_OWNER, writeJournal } from './caption-journal-test-kv'
 import { runSaveAndSubmit, type SubmitActionResult } from './caption-submit'
 
 /**
@@ -20,6 +20,7 @@ function makeController(save: (photoId: string, note: string) => Promise<Caption
   }
   const controller = new CaptionAutosave({
     packId: 'pack-s',
+    owner: TEST_OWNER,
     save: (photoId, note) => save(photoId, note),
     onChange: () => {},
     isOnline: () => true,

@@ -79,7 +79,7 @@ describe('pack report page — caption editor wiring', () => {
     // rev 2) it also takes the current sign-in and per-photo uploaders so
     // device capture captions are evaluated only for their owner.
     expect(submittedBranch).toMatch(
-      /<SubmittedCaptionRecovery\s+propertyId=\{property\.id\}\s+packId=\{pack\.id\}\s+serverNotes=\{serverNotes\}\s+deviceScope=\{deviceScope\}\s+\/>/,
+      /<SubmittedCaptionRecovery\s+key=\{signInKey\}\s+propertyId=\{property\.id\}\s+packId=\{pack\.id\}\s+serverNotes=\{serverNotes\}\s+deviceScope=\{deviceScope\}\s+\/>/,
     )
     expect(submittedBranch).not.toContain('PackCaptionProvider')
     expect(submittedBranch).not.toContain('PackCaptionSubmit')

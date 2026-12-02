@@ -538,10 +538,14 @@ export default async function PackReportPage({
     ...Object.fromEntries(photoRows.map((p) => [p.id, p.uploaded_by])),
   }
   const deviceScope = { userId: ctx.user.id, companyId: ctx.company.id, uploaderById }
+  // Keyed by the sign-in: a different user or company REMOUNTS the device
+  // caption UI, so no text held in React state survives a switch.
+  const signInKey = `${ctx.user.id}:${ctx.company.id}`
   if (!isDraft) {
     return (
       <>
         <SubmittedCaptionRecovery
+          key={signInKey}
           propertyId={property.id}
           packId={pack.id}
           serverNotes={serverNotes}
@@ -553,6 +557,7 @@ export default async function PackReportPage({
   }
   return (
     <PackCaptionProvider
+      key={signInKey}
       propertyId={property.id}
       packId={pack.id}
       serverNotes={serverNotes}

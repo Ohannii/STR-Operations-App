@@ -154,6 +154,7 @@ export function PackCaptionProvider({
     () =>
       new CaptionAutosave({
         packId,
+        owner: { userId: deviceScope.userId, companyId: deviceScope.companyId },
         save: async (photoId, note, expected) => {
           try {
             const res = await saveDraftPhotoCaptionAction({
@@ -179,8 +180,8 @@ export function PackCaptionProvider({
         },
         onChange: () => setTick((t) => t + 1),
       }),
-    // The pack identity defines the controller; server notes seed it below.
-    [packId],
+    // The pack and the SIGN-IN define the controller; server notes seed it.
+    [packId, deviceScope.userId, deviceScope.companyId],
   )
 
   // Seed per mount: restore this device's caption journal over the server
@@ -299,7 +300,10 @@ export function PackCaptionProvider({
     (id) => controller.textFor(id),
     isAcked,
   )
-  const otherSignInCount = photoIds.filter((id) => deviceScan.otherSignIn.has(id)).length
+  const otherSignInCount = new Set([
+    ...photoIds.filter((id) => deviceScan.otherSignIn.has(id)),
+    ...controller.otherSignInPhotoIds(),
+  ]).size
 
   const page = controller.pageStatus()
 
@@ -682,9 +686,9 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
       {otherSignInCount > 0 && !submitting ? (
         <p className="text-[11px] text-slate-600">
           This phone also holds information for {otherSignInCount} photo
-          {otherSignInCount === 1 ? '' : 's'} in this pack saved under another sign-in. It is
-          not shown or used here. Ask the person who took the photo
-          {otherSignInCount === 1 ? '' : 's'}.
+          {otherSignInCount === 1 ? '' : 's'} in this pack saved under another sign-in or by an
+          older version of the app. It is not shown, used or deleted here. If someone else worked
+          on this pack on this phone, ask them to check their captions.
         </p>
       ) : null}
       {submitError ? (
@@ -932,11 +936,13 @@ export function SubmittedCaptionRecovery({
       companyId: deviceScope.companyId,
       propertyId,
     }
-    const journal = applySubmittedRecovery(packId, serverNotes)
+    // Both sources are owner-only: another sign-in's text is never read into
+    // this panel, cleared or offered for discard.
+    const journal = applySubmittedRecovery(packId, serverNotes, scope)
     void scanDevice(scope, deviceScope.uploaderById).then((scan) => {
       if (!live) return
-      setItems([...journal, ...submittedDeviceCaptionItems(scope, scan, serverNotes)])
-      setOtherSignIn(scan.otherSignIn.size)
+      setItems([...journal.items, ...submittedDeviceCaptionItems(scope, scan, serverNotes)])
+      setOtherSignIn(new Set([...scan.otherSignIn, ...journal.otherPhotoIds]).size)
     })
     return () => {
       live = false
@@ -950,8 +956,9 @@ export function SubmittedCaptionRecovery({
       <div className="mx-auto max-w-4xl px-6 pt-4 print:hidden">
         <p role="status" className="text-xs text-slate-600">
           This phone holds information for {otherSignIn} photo{otherSignIn === 1 ? '' : 's'} of
-          this pack saved under another sign-in. It is not shown here. Ask the person who took
-          the photo{otherSignIn === 1 ? '' : 's'}.
+          this pack saved under another sign-in or by an older version of the app. It is not
+          shown or deleted here. If someone else worked on this pack on this phone, ask them to
+          check their captions.
         </p>
       </div>
     )
@@ -1032,7 +1039,8 @@ export function SubmittedCaptionRecovery({
         {otherSignIn > 0 ? (
           <p className="mt-1 text-xs">
             This phone also holds information for {otherSignIn} photo
-            {otherSignIn === 1 ? '' : 's'} saved under another sign-in. It is not shown here.
+            {otherSignIn === 1 ? '' : 's'} saved under another sign-in or by an older version of
+            the app. It is not shown or deleted here.
           </p>
         ) : null}
         {backup.status === 'copied' ? (
