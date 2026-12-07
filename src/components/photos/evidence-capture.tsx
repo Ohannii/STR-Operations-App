@@ -307,7 +307,10 @@ export function EvidenceCapture({
   // capture, and these records carry bytesStaged — that is what draws the
   // per-photo "uploaded" checkmarks on the strip and review list. Safe with ''
   // (flag capture): snapshot is empty and the worker no-ops.
-  const packQueue = usePackQueue(evidencePackId ?? '')
+  const packQueue = usePackQueue(
+    evidencePackId ?? '',
+    userId && companyId ? { userId, companyId } : null,
+  )
   // Depend on the records ARRAY itself (a stable snapshot that gets a new
   // identity on every queue change), not on the wrapper object. The memo
   // recomputes exactly when the queue changes and sets no state, so badge

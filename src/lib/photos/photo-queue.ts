@@ -54,6 +54,11 @@ import {
   uploadableRecords,
   type QueueSummary,
   type QueuedPhotoMeta,
+  isQueueOwner,
+  partitionByOwner,
+  recordOwnedBy,
+  sameQueueOwner,
+  type QueueOwner,
 } from '@/lib/photos/photo-queue-state'
 import {
   bumpHighWater,
@@ -68,6 +73,7 @@ import {
   type NoteShadow,
 } from '@/lib/photos/capture-note-shadow'
 import { canonicalCaptionOrNull, captionTooLong } from '@/lib/photos/caption-canonical'
+import { createClient } from '@/lib/supabase/client'
 
 /**
  * Sequential upload worker for the durable photo queue (Outcome 3).
@@ -124,6 +130,12 @@ type PackQueueState = {
    * when the id is not listed here.
    */
   discardedIds: string[]
+  /**
+   * Ids of records on this device for this pack that belong to ANOTHER
+   * sign-in, or to no verifiable sign-in. Ids only: they are never shown,
+   * released, uploaded, discarded or deleted here (sign-in isolation).
+   */
+  otherSignInIds: string[]
 }
 
 const EMPTY_SUMMARY: QueueSummary = {
@@ -147,6 +159,7 @@ const EMPTY: PackQueueState = {
   draining: false,
   hydrated: false,
   discardedIds: [],
+  otherSignInIds: [],
 }
 
 const states = new Map<string, PackQueueState>()
@@ -154,6 +167,114 @@ const listeners = new Set<() => void>()
 const running = new Set<string>()
 const emit = () => {
   for (const l of listeners) l()
+}
+
+/**
+ * SIGN-IN ISOLATION (7 Dec 2026). Which sign-in owns this pack's queue in
+ * THIS page. Every mounted queue consumer binds the session it was rendered
+ * for; the owner is known only while at least one binding exists AND all
+ * bindings agree. Anything else (none bound, or two different sign-ins) is
+ * "unknown", and unknown FAILS CLOSED: nothing is shown, released, uploaded,
+ * discarded or deleted. Each change of owner bumps an epoch, and a running
+ * drain stops at its next step when the epoch it started under has moved.
+ */
+const ownerBindings = new Map<string, Map<symbol, QueueOwner>>()
+const ownerEpochs = new Map<string, number>()
+
+export const SIGN_IN_UNCONFIRMED =
+  'This page could not confirm who is signed in, so photos saved on this phone are not shown or uploaded here.'
+
+export function queueOwnerFor(packId: string): QueueOwner | null {
+  const bound = ownerBindings.get(packId)
+  if (!bound || bound.size === 0) return null
+  let owner: QueueOwner | null = null
+  for (const o of bound.values()) {
+    if (owner === null) owner = o
+    else if (!sameQueueOwner(owner, o)) return null
+  }
+  return owner
+}
+
+function ownerEpoch(packId: string): number {
+  return ownerEpochs.get(packId) ?? 0
+}
+
+/**
+ * Bind the signed-in user and company that this page was rendered for to a
+ * pack's queue. Returns the unbind function. An invalid owner binds nothing
+ * (and so leaves the owner unknown).
+ */
+export function bindQueueOwner(packId: string, owner: QueueOwner | null): () => void {
+  if (!packId || !isQueueOwner(owner)) return () => {}
+  const before = queueOwnerFor(packId)
+  const token = Symbol('queue-owner')
+  let bound = ownerBindings.get(packId)
+  if (!bound) {
+    bound = new Map()
+    ownerBindings.set(packId, bound)
+  }
+  bound.set(token, { userId: owner.userId, companyId: owner.companyId })
+  if (!sameQueueOwner(before, queueOwnerFor(packId))) {
+    ownerEpochs.set(packId, ownerEpoch(packId) + 1)
+  }
+  return () => {
+    const cur = ownerBindings.get(packId)
+    if (!cur || !cur.has(token)) return
+    const prev = queueOwnerFor(packId)
+    cur.delete(token)
+    if (cur.size === 0) ownerBindings.delete(packId)
+    if (!sameQueueOwner(prev, queueOwnerFor(packId))) {
+      ownerEpochs.set(packId, ownerEpoch(packId) + 1)
+    }
+  }
+}
+
+/**
+ * Optional check of the browser's CURRENT session user (another tab may have
+ * signed someone else in since this page rendered). Installed by the hook;
+ * absent in unit tests. A throw, a timeout or a different user fails closed.
+ */
+type SessionProbe = () => Promise<string | null>
+let sessionProbe: SessionProbe | null = null
+export function setQueueSessionProbe(probe: SessionProbe | null): void {
+  sessionProbe = probe
+}
+const SESSION_PROBE_TIMEOUT_MS = 5_000
+
+/** The browser session's user id, read locally (no profile lookup). Used only
+ *  as a fail-closed tripwire, never as proof of identity: the server still
+ *  authorises every call. */
+async function browserSessionUserId(): Promise<string | null> {
+  const { data } = await createClient().auth.getSession()
+  return data.session?.user.id ?? null
+}
+
+/** Owner epoch at which the session was found to belong to someone else.
+ *  The pack stays fail-closed until the page binds a new owner (reload). */
+const sessionMismatchAt = new Map<string, number>()
+const SESSION_MISMATCH =
+  'You are no longer signed in as the person this page was opened for, so photos saved on this phone are not shown or uploaded here. Reload the page.'
+
+function sessionMismatched(packId: string): boolean {
+  return sessionMismatchAt.get(packId) === ownerEpoch(packId)
+}
+
+async function sessionStillOwner(owner: QueueOwner): Promise<boolean> {
+  if (!sessionProbe) return true
+  try {
+    const userId = await withDeadline(sessionProbe(), SESSION_PROBE_TIMEOUT_MS, 'Checking sign-in')
+    return userId === owner.userId
+  } catch {
+    return false
+  }
+}
+
+/** This sign-in's records of the pack, plus the ids of everyone else's. */
+async function listOwnQueued(
+  packId: string,
+  owner: QueueOwner | null,
+): Promise<{ own: QueuedPhotoRecord[]; otherIds: string[] }> {
+  return partitionByOwner(await listQueuedForPack(packId), owner)
 }
 
 function isOnline(): boolean {
@@ -225,11 +346,27 @@ function toMeta(r: QueuedPhotoRecord): QueuedPhotoMeta {
 
 /** Re-read the pack's records from IndexedDB into the store. */
 export async function refreshQueue(packId: string): Promise<void> {
+  const owner = queueOwnerFor(packId)
+  if (!owner || sessionMismatched(packId)) {
+    // FAIL CLOSED: with no confirmed sign-in nothing on the device is shown,
+    // and the error blocks capture and submission like a storage fault.
+    setState(packId, {
+      records: [],
+      otherSignInIds: [],
+      online: isOnline(),
+      storageError: owner ? SESSION_MISMATCH : SIGN_IN_UNCONFIRMED,
+      hydrated: false,
+    })
+    return
+  }
   try {
-    const records = await listQueuedForPack(packId)
+    const { own, otherIds } = await listOwnQueued(packId, owner)
+    // The owner may have changed while IndexedDB was being read.
+    if (!sameQueueOwner(owner, queueOwnerFor(packId))) return refreshQueue(packId)
     setState(packId, {
       // Strip blobs out of the snapshot the UI subscribes to.
-      records: records.map(toMeta),
+      records: own.map(toMeta),
+      otherSignInIds: otherIds,
       online: isOnline(),
       storageError: null,
       hydrated: true,
@@ -263,6 +400,10 @@ export async function enqueuePhoto(
     release: boolean
   },
 ): Promise<void> {
+  // A photo is only ever saved under the sign-in this page is bound to.
+  if (!recordOwnedBy(scope, queueOwnerFor(scope.packId))) {
+    throw new Error(SIGN_IN_UNCONFIRMED + ' Reload the page before capturing.')
+  }
   void requestPersistentStorage()
   const now = new Date().toISOString()
   const record: QueuedPhotoRecord = {
@@ -325,6 +466,13 @@ export async function releaseQueued(
   editsById?: Record<string, NoteEdit>,
 ): Promise<{ failedIds: string[] }> {
   const intended: string[] | null = notesById ? Object.keys(notesById) : null
+  // Sign-in isolation: release only this sign-in's records. Unknown owner
+  // releases nothing; a handoff gets all of its photos back as failed.
+  const owner = queueOwnerFor(packId)
+  if (!owner) return { failedIds: intended ?? [] }
+  /** Records found to be another sign-in's: never released, and (without an
+   *  intended handoff) never reported as this sign-in's failures. */
+  const foreign = new Set<string>()
 
   // ONE WRITE PER PHOTO (hotfix, one-tap attach). Each record carries its
   // photo blobs inline, so every claim rewrites the whole record and every
@@ -348,7 +496,7 @@ export async function releaseQueued(
 
   let captionBlocked: Set<string>
   try {
-    captionBlocked = new Set((await reconcileNoteShadows(packId, carried)).blocked)
+    captionBlocked = new Set((await reconcileNoteShadows(packId, carried, owner)).blocked)
   } catch (err) {
     // reconcileNoteShadows is per-shadow exception-isolated; reaching here
     // means storage itself is unusable — release NOTHING (fail closed).
@@ -407,6 +555,10 @@ export async function releaseQueued(
       let carryApplies = false
       const claimed = await claimQueuedPhoto(id, (cur) => {
         if (cur.packId !== packId) return null
+        if (!recordOwnedBy(cur, owner)) {
+          foreign.add(id)
+          return null
+        }
         // A shadow whose scope does not match is never applied (reconcile's
         // rule) — and reconcile would have left it alone, so fall back to
         // the plain release for this photo.
@@ -430,12 +582,14 @@ export async function releaseQueued(
           return // unresolved -> failedIds
         }
         if (fresh.packId !== packId) return // never another pack's record
+        if (!recordOwnedBy(fresh, owner)) return // never another sign-in's
         if (fresh.state === 'saved_local' && !fresh.discardRequested) {
           dbg('release:caption-order-unproven', { photoId: id })
           return // unresolved -> failedIds, record + shadow kept
         }
         rec = fresh
       }
+      if (foreign.has(id)) return // another sign-in's: untouched, not ours to report
       if (carry && carryApplies) {
         // IDENTITY PROOF for the carried release caption (same rule as
         // reconcile): resolved only if the record holds EXACTLY that edit.
@@ -477,7 +631,9 @@ export async function releaseQueued(
 
   // With an intended set, an intended id that never appeared in the listing
   // is never resolved, so it is reported (rev 8). Object.keys is unique.
-  const failedIds = (intended ?? ids).filter((id) => !resolved.has(id))
+  const failedIds = intended
+    ? intended.filter((id) => !resolved.has(id))
+    : ids.filter((id) => !resolved.has(id) && !foreign.has(id))
   try {
     await refreshQueue(packId)
   } catch {
@@ -502,9 +658,13 @@ export async function updateQueuedNote(
   editedAtMs: number,
   editId: string,
 ): Promise<boolean> {
+  const owner = queueOwnerFor(packId)
+  if (!owner) return false // unknown sign-in: never write
   try {
     const updated = await claimQueuedPhoto(photoId, (cur) =>
-      cur.packId === packId ? noteEditDecision(cur, note, editedAtMs, editId) : null,
+      cur.packId === packId && recordOwnedBy(cur, owner)
+        ? noteEditDecision(cur, note, editedAtMs, editId)
+        : null,
     )
     if (updated !== null && shadowSatisfied(updated, { note, v: editedAtMs, editId })) {
       clearNoteShadowIfIdentity(packId, photoId, editId)
@@ -543,17 +703,21 @@ export async function reconcileNoteShadows(
    *  applies and proves inside its own release claim — skipped here so the
    *  photo is not rewritten twice. Matched by exact edit identity. */
   carriedByRelease?: ReadonlyMap<string, { editId: string }>,
+  /** Defaults to the pack's bound sign-in. Unknown: nothing is touched. */
+  owner: QueueOwner | null = queueOwnerFor(packId),
 ): Promise<{ blocked: string[] }> {
   const blocked: string[] = []
+  if (!owner) return { blocked }
   for (const s of readNoteShadows(packId)) {
     if (carriedByRelease?.get(s.photoId)?.editId === s.editId) continue
     try {
       let rec = await getQueuedPhoto(s.photoId)
       if (!rec) continue
       if (!shadowScopeMatches(rec, s, packId)) continue
+      if (!recordOwnedBy(rec, owner)) continue // another sign-in's: untouched
       if (!shadowSatisfied(rec, s)) {
         await claimQueuedPhoto(s.photoId, (cur) =>
-          shadowScopeMatches(cur, s, packId)
+          shadowScopeMatches(cur, s, packId) && recordOwnedBy(cur, owner)
             ? noteEditDecision(cur, s.note, s.v, s.editId)
             : null,
         )
@@ -627,7 +791,12 @@ export async function captionGateForAttach(
  *  immediately. The attempts counter RESETS here — a human deliberately
  *  retrying deserves a fresh quiet-retry budget, not an instant re-exhaust. */
 export async function retryFailed(packId: string): Promise<void> {
-  const records = await listQueuedForPack(packId)
+  const owner = queueOwnerFor(packId)
+  if (!owner) {
+    await refreshQueue(packId)
+    return
+  }
+  const { own: records } = await listOwnQueued(packId, owner)
   for (const r of records) {
     if (r.state === 'failed') {
       await patchQueuedPhoto(r.id, {
@@ -742,6 +911,7 @@ export async function requestDiscard(
 ): Promise<void> {
   const rec = await getQueuedPhoto(photoId)
   if (!rec || rec.packId !== packId) return
+  if (!recordOwnedBy(rec, queueOwnerFor(packId))) return // never another sign-in's
   await patchQueuedPhoto(photoId, {
     discardRequested: true,
     discardReason: reason,
@@ -822,6 +992,9 @@ function isCancelledByServer(message: string): boolean {
 async function freshOrAbort(photoId: string): Promise<QueuedPhotoRecord | null> {
   const rec = await getQueuedPhoto(photoId)
   if (!rec || rec.discardRequested) return null
+  // Sign-in isolation: a record that is not the CURRENT owner's (or any
+  // record once the owner is unknown or changed) stops all work at once.
+  if (!recordOwnedBy(rec, queueOwnerFor(rec.packId))) return null
   return rec
 }
 
@@ -1231,6 +1404,14 @@ function scheduleRetryWake(packId: string): void {
 /** Drain the pack's queue sequentially. Safe to call repeatedly. */
 export async function drainQueue(packId: string): Promise<void> {
   if (running.has(packId)) return
+  // SIGN-IN ISOLATION: drain only under a confirmed owner, and only that
+  // owner's records. Server calls run under the browser's CURRENT session,
+  // so the drain also stops as soon as the bound owner changes.
+  const owner = queueOwnerFor(packId)
+  if (!owner || sessionMismatched(packId)) return
+  const epoch = ownerEpoch(packId)
+  const stillOwner = () =>
+    ownerEpoch(packId) === epoch && sameQueueOwner(owner, queueOwnerFor(packId))
   running.add(packId)
   // We are running now; any pending wake-up is redundant and is re-booked in
   // the finally below if it is still needed.
@@ -1240,7 +1421,13 @@ export async function drainQueue(packId: string): Promise<void> {
     // CAPTION SHADOWS FIRST (P0 blocker review, 22 Oct 2026): fold any
     // synchronously-persisted capture caption shadows into their IndexedDB
     // records before any upload/attach work can carry a caption forward.
-    await reconcileNoteShadows(packId)
+    if (!(await sessionStillOwner(owner))) {
+      dbg('drain:sign-in-changed', { detail: 'session user differs from page owner' })
+      sessionMismatchAt.set(packId, epoch)
+      return // the finally's refresh renders the fail-closed state
+    }
+    if (!stillOwner()) return
+    await reconcileNoteShadows(packId, undefined, owner)
     // RECLAIM STRANDED WORK FIRST. Records left in `uploading`/`attaching`
     // by a killed page were previously invisible to every picker and stalled
     // forever while the UI said "Uploading N photos…". Reclaim ONLY records
@@ -1250,7 +1437,7 @@ export async function drainQueue(packId: string): Promise<void> {
     // late response from the dead attempt can only 409/replay-verify.
     {
       const stranded = reclaimableRecords(
-        (await listQueuedForPack(packId)).map((r) => r),
+        (await listOwnQueued(packId, owner)).own,
         Date.now(),
       )
       let reclaimed = 0
@@ -1258,9 +1445,10 @@ export async function drainQueue(packId: string): Promise<void> {
         // Atomic: re-checks staleness inside the transaction, so a worker
         // that re-leased the record between our list and now is respected.
         // Exception-isolated: one hung reclaim must not stop the others.
+        if (!stillOwner()) break
         try {
           const got = await claimQueuedPhoto(r.id, (cur) =>
-            reclaimDecision(cur, Date.now()),
+            recordOwnedBy(cur, owner) ? reclaimDecision(cur, Date.now()) : null,
           )
           if (got) {
             reclaimed += 1
@@ -1277,7 +1465,9 @@ export async function drainQueue(packId: string): Promise<void> {
     }
     for (;;) {
       if (!isOnline()) break
-      const all = await listQueuedForPack(packId)
+      if (!stillOwner()) break // sign-in changed: stop before any more work
+      const { own: all } = await listOwnQueued(packId, owner)
+      if (!stillOwner()) break
 
       // Cleanup first: a photo the inspector removed blocks the pack until
       // the server confirms no intent survives, so it outranks everything.
@@ -1425,9 +1615,16 @@ export const photoQueue = {
  * Subscribe to a pack's queue and resume it automatically on mount, BFCache
  * restore, tab visibility (returning from a phone call) and reconnect.
  */
-export function usePackQueue(packId: string): PackQueueState & {
+export function usePackQueue(
+  packId: string,
+  /** The signed-in user and company this page was rendered for. null or
+   *  incomplete = unknown, and the queue fails closed. */
+  owner: QueueOwner | null,
+): PackQueueState & {
   describe: ReturnType<typeof describeQueue>
 } {
+  const ownerUserId = owner?.userId ?? ''
+  const ownerCompanyId = owner?.companyId ?? ''
   const router = useRouter()
   const state = useSyncExternalStore(
     photoQueue.subscribe,
@@ -1448,6 +1645,8 @@ export function usePackQueue(packId: string): PackQueueState & {
 
   useEffect(() => {
     let cancelled = false
+    if (!sessionProbe) setQueueSessionProbe(browserSessionUserId)
+    const unbind = bindQueueOwner(packId, { userId: ownerUserId, companyId: ownerCompanyId })
     const resume = () => {
       if (cancelled) return
       void refreshQueue(packId).then(() => {
@@ -1470,12 +1669,13 @@ export function usePackQueue(packId: string): PackQueueState & {
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       cancelled = true
+      unbind()
       window.removeEventListener('pageshow', resume)
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [packId])
+  }, [packId, ownerUserId, ownerCompanyId])
 
   return { ...state, describe: describeQueue(state.summary, state.online) }
 }

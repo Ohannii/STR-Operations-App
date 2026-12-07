@@ -5,6 +5,7 @@ import { AlertTriangle, Camera, CheckCircle2, Loader2, Trash2 } from 'lucide-rea
 import { discardEvidencePackAction } from '@/app/properties/[id]/packs/actions'
 import { packCapture, usePackCapture } from '@/lib/photos/pack-capture-store'
 import { usePackQueue } from '@/lib/photos/photo-queue'
+import type { QueueOwner } from '@/lib/photos/photo-queue-state'
 import {
   describePackStatus,
   shouldSuppressPackStatusBanner,
@@ -28,11 +29,12 @@ function useIntended(
   packId: string,
   linkedPhotoCount: number,
   serverUnresolved: number | null,
+  owner: QueueOwner | null,
 ) {
   const { intendedTotal, blocking, pending, failed } = usePackCapture(packId)
   // Durable device queue (Outcome 3): photos whose bytes are safe on this
   // device but which the server has not confirmed yet.
-  const queue = usePackQueue(packId)
+  const queue = usePackQueue(packId, owner)
   useEffect(() => {
     packCapture.syncBaseline(packId, linkedPhotoCount)
   }, [packId, linkedPhotoCount])
@@ -72,16 +74,20 @@ export function PackStatusBanner({
   linkedPhotoCount,
   serverUnresolvedCount = 0,
   className,
+  owner,
 }: {
   packId: string
   linkedPhotoCount: number
   serverUnresolvedCount?: number | null
   className?: string
+  /** The signed-in user and company (device-queue sign-in isolation). */
+  owner: QueueOwner | null
 }) {
   const { intended, pending, failed, queuedLocal, storageError } = useIntended(
     packId,
     linkedPhotoCount,
     serverUnresolvedCount,
+    owner,
   )
 
   // PackQueuePanel owns the message whenever the device queue has records or

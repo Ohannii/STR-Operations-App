@@ -500,7 +500,10 @@ export default async function PackReportPage({
               can be started for the next turnover.
             </p>
             <div className="mt-3">
-              <PackCaptionSubmit photoCount={photoRows.length} />
+              <PackCaptionSubmit
+                photoCount={photoRows.length}
+                owner={{ userId: ctx.user.id, companyId: ctx.company.id }}
+              />
             </div>
           </div>
         ) : null}

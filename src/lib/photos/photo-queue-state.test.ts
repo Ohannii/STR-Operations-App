@@ -32,6 +32,10 @@ import {
   WORKER_LEASE_MS,
   packScopeError,
   recordMatchesScope,
+  isQueueOwner,
+  partitionByOwner,
+  recordOwnedBy,
+  sameQueueOwner,
   retryDelayMs,
   summarizeQueue,
   type QueuedPhotoMeta,
@@ -1068,5 +1072,44 @@ describe('describeQueue', () => {
     const d = describeQueue(summarizeQueue([rec('saved_local')]), true)
     expect(d.text).toContain('saved on this device')
     expect(d.text).toContain('not attached yet')
+  })
+})
+
+describe('sign-in isolation helpers (7 Dec 2026)', () => {
+  const owner = { userId: 'u1', companyId: 'co1' }
+
+  it('isQueueOwner requires both ids as non-empty strings', () => {
+    expect(isQueueOwner(owner)).toBe(true)
+    expect(isQueueOwner(null)).toBe(false)
+    expect(isQueueOwner({ userId: '', companyId: 'co1' })).toBe(false)
+    expect(isQueueOwner({ userId: 'u1' })).toBe(false)
+    expect(isQueueOwner({ userId: 1, companyId: 'co1' })).toBe(false)
+  })
+
+  it('recordOwnedBy is exact and fails closed on any unknown side', () => {
+    expect(recordOwnedBy({ userId: 'u1', companyId: 'co1' }, owner)).toBe(true)
+    expect(recordOwnedBy({ userId: 'u2', companyId: 'co1' }, owner)).toBe(false)
+    expect(recordOwnedBy({ userId: 'u1', companyId: 'co2' }, owner)).toBe(false)
+    expect(recordOwnedBy({}, owner)).toBe(false)
+    expect(recordOwnedBy({ userId: '', companyId: '' }, { userId: '', companyId: '' })).toBe(false)
+    expect(recordOwnedBy({ userId: 'u1', companyId: 'co1' }, null)).toBe(false)
+  })
+
+  it('partitionByOwner returns own records and only the ids of the rest', () => {
+    const recs = [
+      { id: 'a', userId: 'u1', companyId: 'co1', note: 'mine' },
+      { id: 'b', userId: 'u2', companyId: 'co1', note: 'secret' },
+      { id: 'c', note: 'no owner' },
+    ]
+    const { own, otherIds } = partitionByOwner(recs, owner)
+    expect(own.map((r) => r.id)).toEqual(['a'])
+    expect(otherIds).toEqual(['b', 'c'])
+    expect(partitionByOwner(recs, null).own).toEqual([])
+  })
+
+  it('sameQueueOwner: null never equals anything', () => {
+    expect(sameQueueOwner(owner, { ...owner })).toBe(true)
+    expect(sameQueueOwner(owner, null)).toBe(false)
+    expect(sameQueueOwner(null, null)).toBe(false)
   })
 })

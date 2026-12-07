@@ -7,6 +7,7 @@ import {
   recoverPrearrivalPhotoIntentAction,
 } from '@/app/properties/[id]/packs/actions'
 import { usePackQueue } from '@/lib/photos/photo-queue'
+import type { QueueOwner } from '@/lib/photos/photo-queue-state'
 import { filterTrueOrphans, ORPHAN_GRACE_MS } from '@/lib/photos/photo-queue-state'
 
 export type UnresolvedIntent = {
@@ -35,12 +36,15 @@ export function UnresolvedIntentsPanel({
   propertyId,
   packId,
   intents,
+  owner,
 }: {
   propertyId: string
   packId: string
   intents: UnresolvedIntent[]
+  /** The signed-in user and company (device-queue sign-in isolation). */
+  owner: QueueOwner | null
 }) {
-  const queue = usePackQueue(packId)
+  const queue = usePackQueue(packId, owner)
 
   // TIMER-DRIVEN timestamp: render stays pure (no Date.now() during render).
   // `now` is null until established, and while it is null — or before the
@@ -57,7 +61,9 @@ export function UnresolvedIntentsPanel({
 
   useEffect(() => {
     if (now === null || !queue.hydrated) return
-    const localIds = new Set(queue.records.map((r) => r.id))
+    // Another sign-in's records on this phone are still device-held work:
+    // never accuse them of being orphans (ids only; never shown here).
+    const localIds = new Set([...queue.records.map((r) => r.id), ...queue.otherSignInIds])
     let nextCrossing: number | null = null
     for (const intent of intents) {
       if (localIds.has(intent.id) || !intent.createdAt) continue
@@ -69,7 +75,7 @@ export function UnresolvedIntentsPanel({
     if (nextCrossing === null) return
     const t = setTimeout(() => setNow(Date.now()), Math.max(250, nextCrossing - now + 50))
     return () => clearTimeout(t)
-  }, [now, intents, queue.hydrated, queue.records])
+  }, [now, intents, queue.hydrated, queue.records, queue.otherSignInIds])
 
   if (!queue.hydrated || now === null) return null
 
@@ -77,7 +83,7 @@ export function UnresolvedIntentsPanel({
   // hydration, excludes worker-owned ids, applies the cross-device grace.
   const orphans = filterTrueOrphans(
     intents,
-    new Set(queue.records.map((r) => r.id)),
+    new Set([...queue.records.map((r) => r.id), ...queue.otherSignInIds]),
     true,
     now,
   )
