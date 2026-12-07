@@ -31,6 +31,7 @@ import {
 import { copyTextWithFallback } from '@/lib/photos/caption-outcomes'
 import { FLUSH_FAILED_MESSAGE, runSaveAndSubmit } from '@/lib/photos/caption-submit'
 import { usePackQueue } from '@/lib/photos/photo-queue'
+import type { QueueOwner } from '@/lib/photos/photo-queue-state'
 
 /**
  * Pack-report caption editor (P0, 22 Oct 2026).
@@ -440,7 +441,14 @@ export function PackCaptionStatusChip() {
  * is already in flight. On any failure the pack stays a draft and every
  * draft stays on the device — no silent clears, no fake success.
  */
-export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
+export function PackCaptionSubmit({
+  photoCount,
+  owner,
+}: {
+  photoCount: number
+  /** The signed-in user and company (device-queue sign-in isolation). */
+  owner: QueueOwner | null
+}) {
   const {
     page,
     submit,
@@ -458,7 +466,7 @@ export function PackCaptionSubmit({ photoCount }: { photoCount: number }) {
   // The device photo queue gate this page had before (via PackSubmitButton)
   // is preserved: photos still uploading from this device block submission.
   // The finalize RPC re-proves all of it server-side regardless.
-  const queue = usePackQueue(packId)
+  const queue = usePackQueue(packId, owner)
   const queueBlocked = queue.summary.blocking || queue.storageError !== null
   const blocked = page.blocking || queueBlocked || submitting
   const reason = submitting

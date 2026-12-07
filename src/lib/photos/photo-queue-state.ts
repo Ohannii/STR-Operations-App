@@ -792,6 +792,56 @@ export function recordMatchesScope(
   )
 }
 
+/**
+ * SIGN-IN ISOLATION (7 Dec 2026, lead decision 6 on PR #82). The device
+ * queue is shared by every sign-in of this browser, but its records already
+ * carry the userId/companyId that captured them. Only the CURRENT sign-in's
+ * own records may be shown, released, uploaded, attached, discarded or
+ * deleted. Another sign-in's records, and records with a missing or malformed
+ * owner, are left exactly as they are and are reported only as a count.
+ */
+export type QueueOwner = { userId: string; companyId: string }
+
+export function isQueueOwner(o: unknown): o is QueueOwner {
+  if (!o || typeof o !== 'object') return false
+  const { userId, companyId } = o as { userId?: unknown; companyId?: unknown }
+  return (
+    typeof userId === 'string' &&
+    userId.length > 0 &&
+    typeof companyId === 'string' &&
+    companyId.length > 0
+  )
+}
+
+export function sameQueueOwner(a: QueueOwner | null, b: QueueOwner | null): boolean {
+  return !!a && !!b && a.userId === b.userId && a.companyId === b.companyId
+}
+
+/** True only when the record names exactly this (valid) owner. Unknown owner
+ *  on either side is never a match: fail closed. */
+export function recordOwnedBy(
+  r: { userId?: unknown; companyId?: unknown },
+  owner: QueueOwner | null,
+): boolean {
+  if (!isQueueOwner(owner)) return false
+  return r.userId === owner.userId && r.companyId === owner.companyId
+}
+
+/** Split a pack's records into this owner's and the ids of everyone else's
+ *  (ids only: never their captions, blobs or state). */
+export function partitionByOwner<T extends { id: string; userId?: unknown; companyId?: unknown }>(
+  records: T[],
+  owner: QueueOwner | null,
+): { own: T[]; otherIds: string[] } {
+  const own: T[] = []
+  const otherIds: string[] = []
+  for (const r of records) {
+    if (recordOwnedBy(r, owner)) own.push(r)
+    else otherIds.push(r.id)
+  }
+  return { own, otherIds }
+}
+
 export type PackScope = {
   userId?: string | null
   companyId?: string | null

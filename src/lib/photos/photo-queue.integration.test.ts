@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 /**
  * INTEGRATION regression (chat verification item 3, 22 Jul evening).
@@ -132,7 +132,7 @@ vi.mock('@/lib/photos/photo-queue-db', () => {
   }
 })
 
-import { drainQueue, photoQueue, releaseQueued } from '@/lib/photos/photo-queue'
+import { bindQueueOwner, drainQueue, photoQueue, releaseQueued } from '@/lib/photos/photo-queue'
 import {
   attachEvidencePhotosBatch,
   requestPhotoUploadSlot,
@@ -166,7 +166,13 @@ function seedStagedReleasedRecord(id: string) {
   })
 }
 
+// Sign-in isolation (7 Dec 2026): the page binds the session it rendered for;
+// every record here is captured by u1/co1.
+let unbindOwner: () => void = () => {}
+afterEach(() => unbindOwner())
+
 beforeEach(() => {
+  unbindOwner = bindQueueOwner(PACK, { userId: 'u1', companyId: 'co1' })
   store.clear()
   claimCalls.length = 0
   claimStartTimes.length = 0

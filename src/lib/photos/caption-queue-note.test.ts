@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -102,6 +102,7 @@ vi.mock('@/lib/photos/photo-queue-db', () => {
 
 import {
   captionGateForAttach,
+  bindQueueOwner,
   drainQueue,
   enqueuePhoto,
   reconcileNoteShadows,
@@ -180,7 +181,23 @@ async function setState(id: string, patch: Record<string, unknown>) {
   await claimQueuedPhoto(id, () => patch)
 }
 
+/**
+ * Sign-in isolation (7 Dec 2026): the queue only acts for the sign-in a page
+ * binds. Every record in this file is captured by u1/co1, exactly as the real
+ * page binds the session it was rendered for. Isolation itself is proven in
+ * photo-queue-sign-in.test.ts.
+ */
+const OWNER = { userId: 'u1', companyId: 'co1' }
+const BOUND_PACKS = ['pack-cap', 'pack-prod', 'pack-batch', 'pack-noshadow', 'pack-tie', 'pack-rel', 'pack-rel2', 'pack-limit', 'pack-limit2', 'pack-hwm', 'pack-hwm2', 'pack-h', 'pack-h2', 'pack-h3', 'pack-panel-1', 'pack-panel-2', 'pack-panel-3', 'pack-panel-4', 'pack-r8-1', 'pack-r8-1b', 'pack-r8-1c', 'pack-r8-v', 'pack-r8-2', 'pack-r8-2b', 'pack-r8-3', 'pack-r8-4', 'pack-r8-5', 'pack-r8-5b', 'pack-r9-a', 'pack-r9-b', 'pack-r9-c', 'pack-r9-d', 'pack-r9-e', 'pack-r9-f', 'pack-r9-g', 'pack-r9-h', 'pack-hf-1', 'pack-hf-2', 'pack-hf-3', 'pack-hf-4', 'pack-hf-5', 'pack-hf-7', 'pack-hf-6']
+let unbindOwners: Array<() => void> = []
+
+afterEach(() => {
+  for (const u of unbindOwners) u()
+  unbindOwners = []
+})
+
 beforeEach(() => {
+  unbindOwners = BOUND_PACKS.map((p) => bindQueueOwner(p, OWNER))
   store.clear()
   failGetFor.clear()
   failClaimFor.clear()

@@ -572,12 +572,16 @@ export default async function PropertyPage({
                   linkedPhotoCount={draftPackPhotoCount}
                   serverUnresolvedCount={draftPackPendingIntents}
                   className="mt-3"
+                  owner={{ userId: ctx.user.id, companyId: ctx.company.id }}
                 />
 
                 {/* Device queue: photos whose bytes are safe on this phone but
                     not yet attached. This is how a batch interrupted by a call
                     or reload is found again and finished. */}
-                <PackQueuePanel packId={draftPack.id} />
+                <PackQueuePanel
+                  packId={draftPack.id}
+                  owner={{ userId: ctx.user.id, companyId: ctx.company.id }}
+                />
 
                 {/* Server-truth unresolved uploads: recapture, or exclude with
                     an audited reason. No silent escape. */}
@@ -585,6 +589,7 @@ export default async function PropertyPage({
                   propertyId={property.id}
                   packId={draftPack.id}
                   intents={unresolvedIntents}
+                  owner={{ userId: ctx.user.id, companyId: ctx.company.id }}
                 />
 
                 {/* 2. Add-photos group. */}

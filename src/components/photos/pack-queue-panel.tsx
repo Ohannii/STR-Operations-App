@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { AlertTriangle, CheckCircle2, Loader2, RotateCcw, Smartphone, WifiOff } from 'lucide-react'
 import { drainQueue, releaseQueued, retryFailed, usePackQueue } from '@/lib/photos/photo-queue'
-import { isExhausted } from '@/lib/photos/photo-queue-state'
+import { isExhausted, type QueueOwner } from '@/lib/photos/photo-queue-state'
 
 /**
  * Device queue panel (Outcome 3).
@@ -22,8 +22,20 @@ import { isExhausted } from '@/lib/photos/photo-queue-state'
  *     visibility / online) with no polling.
  *   * Nothing here deletes a record; only an authoritative server attach does.
  */
-export function PackQueuePanel({ packId }: { packId: string }) {
-  const { summary, online, storageError, describe, records } = usePackQueue(packId)
+export function PackQueuePanel({
+  packId,
+  owner,
+}: {
+  packId: string
+  /** The signed-in user and company. Only their own device records are
+   *  shown or acted on here (sign-in isolation). */
+  owner: QueueOwner | null
+}) {
+  const { summary, online, storageError, describe, records, otherSignInIds } = usePackQueue(
+    packId,
+    owner,
+  )
+  const otherCount = otherSignInIds.length
   const [busy, setBusy] = useState<null | 'attach' | 'retry'>(null)
 
   // Diagnosis over mystery: when a photo fails, show WHY. "Retry" without a
@@ -55,7 +67,18 @@ export function PackQueuePanel({ packId }: { packId: string }) {
     )
   }
 
-  if (summary.total === 0) return null
+  // Another sign-in's photos on this phone: a count only, never their
+  // content, and no action that could upload or delete them.
+  const otherNotice =
+    otherCount > 0 ? (
+      <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+        This phone also holds {otherCount} photo{otherCount === 1 ? '' : 's'} for this pack
+        saved under another sign-in. They are not shown, uploaded or deleted here. Ask the
+        person who took them to open this pack on this phone.
+      </p>
+    ) : null
+
+  if (summary.total === 0) return otherNotice
 
   const inFlight = summary.uploading + summary.attaching
   const tone =
@@ -75,6 +98,8 @@ export function PackQueuePanel({ packId }: { packId: string }) {
           : Smartphone
 
   return (
+    <>
+    {otherNotice}
     <div className={`mt-3 rounded-lg border p-3 ${tone}`} role="status" aria-live="polite">
       <p className="flex items-start gap-2 text-sm font-semibold">
         <Icon
@@ -166,5 +191,6 @@ export function PackQueuePanel({ packId }: { packId: string }) {
         ) : null}
       </div>
     </div>
+    </>
   )
 }
