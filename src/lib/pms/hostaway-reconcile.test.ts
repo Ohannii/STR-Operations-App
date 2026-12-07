@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { reconcileHostawayShadow, type Coverage, type ManualJob, type ReconcileInput, type SyncedJob } from './hostaway-reconcile'
+import { NO_ARRIVAL_LABEL, reconcileHostawayShadow, type Coverage, type ManualJob, type ReconcileInput, type SyncedJob } from './hostaway-reconcile'
 import type { PhysicalIdentity } from './hostaway-stays'
 
 // All fixtures are synthetic: invented IDs, no real guests, bookings or credentials.
@@ -34,7 +34,7 @@ const job = (over: Partial<SyncedJob> = {}): SyncedJob => ({
 })
 const input = (reservations: unknown, jobs: (SyncedJob | ManualJob)[] = [], over: Partial<ReconcileInput> = {}): ReconcileInput => ({
   provider: { context: { companyId: COMPANY, connectionId: CONNECTION }, register, listings, reservations },
-  coverage: FULL, observedAt: '2026-12-02T06:00:00Z', existing: { complete: true, jobs }, ...over,
+  coverage: FULL, observedAt: '2026-12-02T06:00:00Z', existing: { complete: true, jobs }, outOfScope: [], ...over,
 })
 function run(...args: Parameters<typeof input>) {
   const result = reconcileHostawayShadow(input(...args))
@@ -153,7 +153,7 @@ describe('uncertain turnovers are never scheduled', () => {
   it.each<[string, unknown[], Partial<ReconcileInput>, string]>([
     ['coverage is partial', [A(), B()], { coverage: { kind: 'partial' } }, 'coverage_incomplete'],
     ['the window stops before the next arrival', [A(), B()], { coverage: { kind: 'complete', from: '2026-12-01', to: '2026-12-13' } }, 'outside_covered_window'],
-    ['no next arrival is known', [A()], {}, 'next_arrival_unknown'],
+    ['no next arrival is known and coverage is partial', [A()], { coverage: { kind: 'partial' } }, 'next_arrival_unknown'],
     ['a row was rejected', [A(), B(), {}], {}, 'rejected_provider_rows'],
     ['the checkout hour is invalid', [A({ checkOutTime: '10am' }), B()], {}, 'checkout_not_schedulable'],
     ['the next arrival hour is invalid', [A(), B({ checkInTime: 'late' })], {}, 'next_arrival_time_unverified'],
@@ -162,7 +162,7 @@ describe('uncertain turnovers are never scheduled', () => {
     ['stays overlap', [A(), B(), other()], {}, 'overlapping_stay'],
     ['the next stay is itself disputed', [A(), B(), row(3, '2026-12-15', '2026-12-18')], {}, 'next_arrival_unreliable'],
     ['a pending stay may come next', [A(), B(), row(3, '2026-12-12', '2026-12-13', { status: 'pending' })], {}, 'next_occupancy_needs_review'],
-    ['an owner stay comes next', [A(), B(), row(3, '2026-12-12', '2026-12-13', { status: 'ownerStay' })], {}, 'next_occupancy_is_owner_stay'],
+    ['an owner stay overlaps', [A(), B(), other({ status: 'ownerStay' })], {}, 'overlapping_owner_or_unconfirmed_stay'],
     ['a pending stay overlaps', [A(), B(), other({ status: 'pending' })], {}, 'overlapping_owner_or_unconfirmed_stay'],
     ['the booking is partly mapped', [A({ reservationUnit: [{ listingUnitId: U1 }, { listingUnitId: 9999 }] }), B()], {}, 'partially_mapped_reservation'],
     ['an unallocated stay may be here', [A(), B(), other({ reservationUnit: [] })], {}, 'unresolved_stay_may_be_here'],
@@ -190,7 +190,11 @@ describe('uncertain turnovers are never scheduled', () => {
 
 describe('known arrivals are never erased by missing data', () => {
   it('holds when the stored next arrival is missing, even if a later one is present', () => {
-    expect(of(run([A()], [job()])).reasons).toEqual(expect.arrayContaining(['next_arrival_unknown', 'previous_next_arrival_not_observed']))
+    // 7 Dec: complete coverage may now say "no arrival booked", but never over a stored arrival it did not see.
+    const gone = of(run([A()], [job()]))
+    expect(gone).toMatchObject({ kind: 'review', proposed: null })
+    expect(gone.reasons).toContain('previous_next_arrival_not_observed')
+    expect(of(run([A()], [job()], { coverage: { kind: 'partial' } })).reasons).toEqual(expect.arrayContaining(['next_arrival_unknown', 'previous_next_arrival_not_observed']))
     const later = of(run([A(), row(3, '2026-12-20', '2026-12-22')], [job()]))
     expect(later).toMatchObject({ kind: 'review', proposed: null, reasons: ['previous_next_arrival_not_observed'] })
   })
@@ -234,6 +238,124 @@ describe('protected and conflicting work', () => {
     expect(of(run([A(moved), B()], [job()])).reasons).toContain('provider_version_conflict')
     expect(of(run([A(moved), B()], [job({ providerUpdatedAt: '2026-11-10T00:00:00Z' })])).reasons).toContain('stale_provider_version')
     expect(of(run([A({ ...moved, updatedOn: V2 }), B()], [job({ observedAt: '2026-12-05T00:00:00Z' })])).reasons).toContain('stale_observation')
+  })
+})
+
+describe('operational decisions of 7 Dec 2026', () => {
+  const VILLA = '7777', UNKNOWN = '8888'
+  const villa = (over: Partial<{ companyId: string; connectionId: string; listingId: string }> = {}) =>
+    ({ companyId: COMPANY, connectionId: CONNECTION, listingId: VILLA, ...over })
+  const owner = (arrivalDate: string, departureDate: string) => row(3, arrivalDate, departureDate, { status: 'ownerStay' })
+
+  describe('a checkout with no known next arrival', () => {
+    it('is created with the "no arrival booked" label when complete coverage spans the checkout', () => {
+      const action = of(run([A()]))
+      expect(action).toMatchObject({ kind: 'create', proposed: {
+        dueOn: '2026-12-12', checkoutUtc: '2026-12-12T08:00:00.000Z', nextArrivalUtc: null, nextArrivalTurnoverKey: null,
+        nextArrivalLabel: 'No arrival booked within checked period', accessReviewBeforeDispatch: false,
+      } })
+      expect(JSON.stringify(action)).not.toMatch(/vacant|empty/i)
+    })
+
+    it('is never labelled from a partial feed or a window that misses the checkout', () => {
+      const partial = of(run([A()], [], { coverage: { kind: 'partial' } }))
+      expect(partial).toMatchObject({ kind: 'review', proposed: null })
+      expect(partial.reasons).toEqual(expect.arrayContaining(['coverage_incomplete', 'next_arrival_unknown']))
+      const short = of(run([A()], [], { coverage: { kind: 'complete', from: '2026-12-01', to: '2026-12-11' } }))
+      expect(short).toMatchObject({ kind: 'review', proposed: null })
+      expect(short.reasons).toContain('outside_covered_window')
+    })
+
+    it('never erases a stored next arrival that the feed did not show', () => {
+      for (const coverage of [FULL, { kind: 'partial' } as Coverage]) {
+        const action = of(run([A()], [job()], { coverage }))
+        expect(action).toMatchObject({ kind: 'review', proposed: null })
+        expect(action.reasons).toContain('previous_next_arrival_not_observed')
+      }
+    })
+
+    it('replaces a stored next arrival with the label only on its explicit cancellation', () => {
+      expect(of(run([A(), B({ status: 'cancelled', updatedOn: V2 })], [job()])))
+        .toMatchObject({ kind: 'update', proposed: { nextArrivalUtc: null, nextArrivalTurnoverKey: null, nextArrivalLabel: NO_ARRIVAL_LABEL } })
+    })
+
+    it('is unchanged when the job already records no next arrival', () => {
+      expect(of(run([A()], [job({ nextArrivalUtc: null, nextArrivalTurnoverKey: null })])).kind).toBe('unchanged')
+    })
+
+    it('is still held by a pending stay or an unresolved stay that may be the real next arrival', () => {
+      expect(of(run([A(), row(3, '2026-12-20', '2026-12-22', { status: 'pending' })])).reasons).toContain('next_occupancy_needs_review')
+      expect(of(run([A(), row(3, '2026-12-20', '2026-12-22', { reservationUnit: [] })])).reasons).toContain('unresolved_stay_may_be_here')
+    })
+  })
+
+  describe('an owner stay or block next', () => {
+    it('creates the checkout inspection, flagged for access review, with the guest arrival kept separate', () => {
+      const action = of(run([A(), B(), owner('2026-12-12', '2026-12-13')]))
+      expect(action).toMatchObject({ kind: 'create', proposed: { nextArrivalTurnoverKey: key(2), accessReviewBeforeDispatch: true, nextArrivalLabel: null } })
+      expect(action.reasons).toEqual(expect.arrayContaining(['next_occupancy_is_owner_stay', 'access_review_before_dispatch']))
+    })
+
+    it('never treats the owner stay as a guest arrival', () => {
+      const action = of(run([A(), owner('2026-12-14', '2026-12-20')]))
+      expect(action).toMatchObject({ kind: 'create', proposed: { nextArrivalUtc: null, nextArrivalLabel: NO_ARRIVAL_LABEL, accessReviewBeforeDispatch: true } })
+    })
+
+    it('keeps an existing unstarted job and flags it', () => {
+      const action = of(run([A(), B(), owner('2026-12-12', '2026-12-13')], [job()]))
+      expect(action.kind).toBe('unchanged')
+      expect(action.reasons).toContain('access_review_before_dispatch')
+    })
+
+    it('still holds an owner stay that overlaps the guest stay', () => {
+      expect(of(run([A(), B(), owner('2026-12-11', '2026-12-13')])).reasons).toContain('overlapping_owner_or_unconfirmed_stay')
+    })
+  })
+
+  describe('reviewed out-of-scope listings', () => {
+    const villaStay = (over: Row = {}) => row(7, '2026-12-11', '2026-12-13', { listingMapId: VILLA, reservationUnit: [], ...over })
+
+    it('are visibly ignored and no longer hold every apartment', () => {
+      const result = run([A(), B(), villaStay()], [], { outOfScope: [villa()] })
+      expect(of(result).kind).toBe('create')
+      expect(result.actions.find(a => a.reservationKey === `${BASE}/r7`)).toMatchObject({ kind: 'ignore', reasons: ['out_of_scope_listing'] })
+    })
+
+    it('review existing work on such a listing instead of dropping it', () => {
+      const stay = villaStay({ reservationUnit: [{ listingUnitId: 9301 }] })
+      const villaJob = job({ jobId: 'job-7', reservationKey: `${BASE}/r7`, turnoverKey: `${BASE}/r7/l${VILLA}/u9301` })
+      const action = run([A(), B(), stay], [villaJob], { outOfScope: [villa()] }).actions.find(a => a.jobId === 'job-7')
+      expect(action).toMatchObject({ kind: 'review', reasons: ['job_kept', 'out_of_scope_listing'] })
+    })
+
+    it('do not cover an unknown listing, which still holds every apartment', () => {
+      const result = run([A(), B(), villaStay({ listingMapId: UNKNOWN })], [], { outOfScope: [villa()] })
+      expect(of(result).reasons).toContain('unresolved_stay_may_be_here')
+      const unknown = result.actions.find(a => a.reservationKey === `${BASE}/r7`)!
+      expect(unknown.kind).toBe('review')
+      expect(unknown.reasons).toContain('unmapped_listing')
+    })
+
+    it('refuse entries of another company or connection, mapped listings and malformed registers', () => {
+      for (const outOfScope of [[villa({ companyId: P1 })], [villa({ connectionId: P1 })], [villa({ listingId: L })], [villa({ listingId: 'abc' })], null]) {
+        expect(reconcileHostawayShadow(input([A(), B()], [], { outOfScope: outOfScope as never }))).toEqual({ ok: false, code: 'invalid_out_of_scope' })
+      }
+    })
+  })
+
+  describe('a rejected provider row', () => {
+    it('holds every create, update and cancel of the whole run, even when an out-of-scope listing is present', () => {
+      const rows = [A({ departureDate: '2026-12-13', updatedOn: V2 }), B(), row(4, '2026-12-10', '2026-12-12', { reservationUnit: [{ listingUnitId: U2 }] }),
+        row(5, '2026-12-20', '2026-12-22', { status: 'cancelled', updatedOn: V2 }), row(7, '2026-12-11', '2026-12-13', { listingMapId: VILLA }), { id: 99 }]
+      const cancelJob = job({ jobId: 'job-5', reservationKey: `${BASE}/r5`, turnoverKey: key(5), dueOn: '2026-12-22', nextArrivalUtc: null, nextArrivalTurnoverKey: null })
+      const result = run(rows, [job(), cancelJob], { outOfScope: [villa()] })
+      expect(result.rejected).toHaveLength(1)
+      for (const k of ['create', 'update', 'cancel']) expect(kinds(result).has(k as never)).toBe(false)
+      for (const a of [of(result), of(result, 4, U2), of(result, 5)]) {
+        expect(a.kind).toBe('review')
+        expect(a.reasons).toContain('rejected_provider_rows')
+      }
+    })
   })
 })
 

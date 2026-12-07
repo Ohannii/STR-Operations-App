@@ -5,7 +5,7 @@
 // apartment. Anything uncertain becomes `review`, which proposes no change.
 // Contract and policies: docs/HOSTAWAY_SHADOW_RECONCILER.md
 import {
-  normaliseHostawayReservations, utcToLocalDate,
+  hostawayId, normaliseHostawayReservations, utcToLocalDate,
   type NormaliseInput, type NormalisedStay, type PhysicalIdentity, type RejectedReservation, type TurnoverCandidate,
 } from './hostaway-stays'
 
@@ -34,6 +34,13 @@ export type SyncedJob = {
 }
 export type ManualJob = { source: 'manual'; jobId: string; propertyId: string; state: JobState; dueOn: string }
 
+/**
+ * One reviewed listing of this company's connection that is deliberately outside
+ * STR inspection scope (decision 7 Dec 2026: e.g. Hostaway-only villas). Supplied
+ * by the caller from a reviewed register; never inferred or hard-coded here.
+ */
+export type OutOfScopeListing = { companyId: string; connectionId: string; listingId: string }
+
 export type ReconcileInput = {
   provider: NormaliseInput
   coverage: Coverage
@@ -41,10 +48,20 @@ export type ReconcileInput = {
   observedAt: string
   /** `complete` = all work including old cancellations (tombstones), not a recent-history view. */
   existing: { complete: boolean; jobs: readonly (SyncedJob | ManualJob)[] }
+  /** Reviewed out-of-scope listings of THIS company and connection. Use [] when there are none. */
+  outOfScope: readonly OutOfScopeListing[]
 }
 
+/** Shown instead of a next arrival when complete coverage found none. Never "vacant". */
+export const NO_ARRIVAL_LABEL = 'No arrival booked within checked period'
+
 export type Proposal = {
-  dueOn: string; checkoutUtc: string; nextArrivalUtc: string; nextArrivalTurnoverKey: string
+  dueOn: string; checkoutUtc: string
+  /** Both null only when complete coverage found no next guest arrival; see `nextArrivalLabel`. */
+  nextArrivalUtc: string | null; nextArrivalTurnoverKey: string | null
+  nextArrivalLabel: typeof NO_ARRIVAL_LABEL | null
+  /** An owner stay or block comes next: access must be reviewed before dispatch. */
+  accessReviewBeforeDispatch: boolean
   providerUpdatedAt: string
 }
 export type ReconcileAction = {
@@ -59,7 +76,7 @@ export type ReconcileAction = {
 }
 export type ReconcileResult =
   | { ok: true; mode: 'shadow'; actions: ReconcileAction[]; rejected: RejectedReservation[] }
-  | { ok: false; code: 'invalid_provider_input' | 'invalid_coverage' | 'invalid_observed_at' | 'invalid_existing' }
+  | { ok: false; code: 'invalid_provider_input' | 'invalid_coverage' | 'invalid_observed_at' | 'invalid_existing' | 'invalid_out_of_scope' }
 
 const NOT_OCCUPYING = new Set<string>(['cancelled', 'declined', 'expired', 'inquiry'])
 const STATES = new Set<string>(['unstarted', 'started', 'submitted', 'manager_cancelled', 'provider_cancelled'])
@@ -71,6 +88,10 @@ const isInstant = (v: unknown): v is string => typeof v === 'string'
 const nullableInstant = (v: unknown) => v === null || isInstant(v)
 const sameInstant = (a: string | null, b: string | null) => (a === null || b === null ? a === b : Date.parse(a) === Date.parse(b))
 const closed = (j: { state: JobState }) => j.state === 'manager_cancelled' || j.state === 'provider_cancelled'
+const INFORMATIONAL_FLAGS = new Set<string>(['possible_extension_verify_occupancy', 'next_occupancy_is_owner_stay'])
+/** Reasons carried on create/update/unchanged: the turnover's flags plus any access-review note. */
+const notes = (t: TurnoverCandidate) => (t.flags.includes('next_occupancy_is_owner_stay')
+  ? [...t.flags, 'access_review_before_dispatch'] : [...t.flags])
 
 function validJobs(jobs: unknown, base: string): jobs is readonly (SyncedJob | ManualJob)[] {
   if (!Array.isArray(jobs)) return false
@@ -100,6 +121,18 @@ export function reconcileHostawayShadow(input: ReconcileInput): ReconcileResult 
   const { companyId, connectionId } = input.provider.context
   const base = `hostaway/${companyId.toLowerCase()}/${connectionId.toLowerCase()}`
   if (!existing || typeof existing.complete !== 'boolean' || !validJobs(existing.jobs, base)) return { ok: false, code: 'invalid_existing' }
+  // Out-of-scope entries must name exactly this company and connection, and never
+  // a listing the identity register maps: a tenant boundary is never weakened.
+  const outOfScope = new Set<string>()
+  if (!Array.isArray(input.outOfScope)) return { ok: false, code: 'invalid_out_of_scope' }
+  const mapped = new Set(input.provider.register.map(r => hostawayId(r.listingId)))
+  for (const o of input.outOfScope as OutOfScopeListing[]) {
+    const id = hostawayId(o?.listingId)
+    if (!id || typeof o.companyId !== 'string' || typeof o.connectionId !== 'string'
+      || o.companyId.toLowerCase() !== companyId.toLowerCase() || o.connectionId.toLowerCase() !== connectionId.toLowerCase()
+      || mapped.has(id)) return { ok: false, code: 'invalid_out_of_scope' }
+    outOfScope.add(id)
+  }
 
   const { stays, turnovers, rejected } = normalised
   const synced = existing.jobs.filter((j): j is SyncedJob => j.source === 'hostaway')
@@ -120,7 +153,7 @@ export function reconcileHostawayShadow(input: ReconcileInput): ReconcileResult 
 
   /** Could this stay, whose apartment is unresolved, really be at the given apartment? */
   const mayBeAt = (o: NormalisedStay, propertyId: string, listingId: string) => {
-    if (o.propertyId) return false
+    if (o.propertyId || outOfScope.has(o.listingId)) return false
     if (o.reasons.includes('unmapped_listing') || o.listingId === listingId) return true
     return input.provider.register.some((r: PhysicalIdentity) => r.listingId === o.listingId
       && (o.unitId === null || r.unitId === null || r.unitId === o.unitId) && sameProperty(r.propertyId, propertyId))
@@ -140,9 +173,12 @@ export function reconcileHostawayShadow(input: ReconcileInput): ReconcileResult 
     if (!t.schedulable) out.push('checkout_not_schedulable', ...t.scheduleBlockers)
     if (!s.providerUpdatedAt) out.push('provider_version_unknown')
     if (s.reasons.includes('partially_mapped_reservation')) out.push('partially_mapped_reservation')
-    for (const f of t.flags) if (f !== 'possible_extension_verify_occupancy') out.push(f)
+    // Informational flags never hold: a possible extension (unmeasured heuristic) and an
+    // owner stay/block next (decision 7 Dec: flag for access review, never suppress work).
+    for (const f of t.flags) if (!INFORMATIONAL_FLAGS.has(f)) out.push(f)
     if (coverage.kind === 'complete' && !covers(s.checkout.localDate, next?.arrival.localDate ?? s.checkout.localDate)) out.push('outside_covered_window')
-    if (!next) out.push('next_arrival_unknown')
+    // Only complete coverage can say "no arrival booked"; a partial feed says nothing.
+    if (!next) { if (coverage.kind !== 'complete') out.push('next_arrival_unknown') }
     else {
       if (next.arrival.issues.length || !next.arrival.utc) out.push('next_arrival_time_unverified')
       else if (t.checkout.utc && Date.parse(next.arrival.utc) < Date.parse(t.checkout.utc)) out.push('next_arrival_before_checkout')
@@ -174,20 +210,32 @@ export function reconcileHostawayShadow(input: ReconcileInput): ReconcileResult 
     const job = s.turnoverKey ? jobByKey.get(s.turnoverKey) : undefined
     const t = s.turnoverKey ? turnoverByKey.get(s.turnoverKey) : undefined
     if (job?.state === 'manager_cancelled') { emit('unchanged', s, job, ['manager_cancelled_tombstone']); continue }
+    if (outOfScope.has(s.listingId)) {
+      // Visible, never silent; existing work on such a listing is a contradiction a person must see.
+      if (job) emit('review', s, job, ['out_of_scope_listing', 'job_kept'])
+      else emit('ignore', s, job, ['out_of_scope_listing'])
+      continue
+    }
 
     if (s.decision === 'candidate' && t) {
       const blockers = candidateBlockers(s, t)
-      // Non-null only when every fact needed for a proposal exists.
-      const proposed: Proposal | null = t.checkout.utc && t.nextArrival?.arrival.utc && s.providerUpdatedAt ? {
-        dueOn: s.checkout.localDate, checkoutUtc: t.checkout.utc, nextArrivalUtc: t.nextArrival.arrival.utc,
-        nextArrivalTurnoverKey: t.nextArrival.turnoverKey, providerUpdatedAt: s.providerUpdatedAt,
-      } : null
+      // Non-null only when every fact needed for a proposal exists. Without a next
+      // arrival, only complete coverage permits the "no arrival booked" label.
+      const next = t.nextArrival
+      const proposed: Proposal | null = t.checkout.utc && s.providerUpdatedAt
+        && (next ? !!next.arrival.utc : coverage.kind === 'complete') ? {
+          dueOn: s.checkout.localDate, checkoutUtc: t.checkout.utc,
+          nextArrivalUtc: next ? next.arrival.utc : null, nextArrivalTurnoverKey: next ? next.turnoverKey : null,
+          nextArrivalLabel: next ? null : NO_ARRIVAL_LABEL,
+          accessReviewBeforeDispatch: t.flags.includes('next_occupancy_is_owner_stay'),
+          providerUpdatedAt: s.providerUpdatedAt,
+        } : null
       if (!job) {
         if (!existing.complete) blockers.push('existing_work_unproven')
         if (unobserved.some(j => j.reservationKey === s.reservationKey)) blockers.push('possible_unit_move')
         if (manual.some(m => !closed(m) && sameProperty(m.propertyId, t.propertyId) && m.dueOn === s.checkout.localDate)) blockers.push('manual_visit_collision')
         if (blockers.length || !proposed) emit('review', s, job, blockers)
-        else emit('create', s, job, t.flags, proposed)
+        else emit('create', s, job, notes(t), proposed)
         continue
       }
       if (job.state === 'provider_cancelled') { emit('review', s, job, ['active_after_provider_cancellation']); continue }
@@ -210,8 +258,8 @@ export function reconcileHostawayShadow(input: ReconcileInput): ReconcileResult 
         else if (previous.decision !== 'candidate' && previous.providerStatus !== 'cancelled') blockers.push('previous_next_arrival_uncertain')
       }
       if (blockers.length || !proposed) emit('review', s, job, blockers)
-      else if (same) emit('unchanged', s, job, t.flags)
-      else emit('update', s, job, t.flags, proposed)
+      else if (same) emit('unchanged', s, job, notes(t))
+      else emit('update', s, job, notes(t), proposed)
       continue
     }
 
