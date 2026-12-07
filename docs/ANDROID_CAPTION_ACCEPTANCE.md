@@ -11,19 +11,49 @@ Status: **not run yet.** Passing unit tests or a Vercel preview is not Android a
 - **No Asana.** Leave every Asana variable unset. Do not report an issue from a photo.
 - Use a spare phone or a separate test browser profile.
 
-## 2. Environment (to be agreed before the run)
+## 2. Environment (lead decision 7 Dec: local only)
 
-Proposed: the app and a disposable Supabase on one computer, with the phone connected by USB.
+The app and a disposable Supabase (Postgres, Auth, Storage) run on one computer. A spare phone connects **by USB** through `adb reverse`. Nothing is exposed to the internet.
 
-1. Use a checkout with **no** `.env` or `.env.local`, so nothing can fall back to production values.
-2. `pnpm exec supabase start`: local Postgres, Auth and Storage in Docker. Do **not** run `supabase link` or `supabase db push`. Whether all migrations replay on an empty database has not been checked; if one fails, stop and report it.
-3. In the shell only, set `NEXT_PUBLIC_SUPABASE_URL=http://localhost:54321`, plus the local anon and service keys that `supabase start` prints. Then run `pnpm build` and `pnpm start`.
-4. Android platform tools are needed on the computer (`adb` is not installed there today):
-   `adb reverse tcp:3000 tcp:3000` and `adb reverse tcp:54321 tcp:54321`.
-5. On the phone, open `http://localhost:3000`. Localhost counts as a secure context, so the camera works without a public tunnel.
-6. **Stop check:** in `chrome://inspect` → Network, every Supabase request must go to `localhost:54321`. If any request goes to `*.supabase.co`, stop.
+### 2.1 Hard boundaries
 
-USB debugging can keep a phone awake. For the long-interruption tests (T3 and T4), unplug the cable during the wait and reconnect it (rerun `adb reverse`) before returning to the app.
+- **Never run any `supabase` command in the owner's main checkout** (`C:\Users\annem\Projects\STR-Operations-App`). Its `supabase/.temp/project-ref` links it to production. Use only a worktree under `C:\Users\annem\Projects\STR-wt\` that has **no** `supabase/.temp` folder.
+- **Allowed commands:** `supabase start`, `supabase status`, `supabase db reset` (local only, without `--linked` or `--db-url`) and `supabase stop`.
+  - **Never:** `link`, `db push`, `migration repair`, `--linked`, `--db-url` or `--project-ref`.
+  - Claude Code's permission rules deny every `supabase` command. The owner runs them, or approves a narrow exception.
+- **No `.env` or `.env.local` in the test checkout.** Values are set in the shell for that session only.
+- **No Asana, Hostaway or Vercel variables** in that shell. Before starting, check with `Get-ChildItem env: | Where-Object Name -Match 'ASANA|HOSTAWAY|SUPABASE|VERCEL'`, which shows names only. Any match from a profile or a previous session must be removed for that shell.
+- **No public tunnel and no plain LAN address.** `http://192.168.x.x:3000` is not a secure context, so the camera fails. A tunnel needs a separate security review.
+
+### 2.2 Steps
+
+1. **Prepare (once):**
+   - Docker Desktop must be running.
+   - Install Android platform tools, which provide `adb`. It is not installed on this computer today.
+   - On each spare phone, enable Developer options → USB debugging.
+2. **Start the local stack:** in the test worktree, run `pnpm.cmd exec supabase start`.
+   - It prints the local API URL (`http://127.0.0.1:54321`) and local-only anon and service keys. These are generic local keys, not production keys; still, do not paste them anywhere public.
+3. **Prove migrations replay:** run `pnpm.cmd exec supabase db reset`. It rebuilds the local database from all files in `supabase/migrations/`. If any migration fails, **stop and report the file name**. Do not edit an applied migration.
+4. **Synthetic data:**
+   - Create one company and one property, both named `TEST …`.
+   - Create two users, inspector A and inspector B, through the app's normal sign-up on the local stack. Local emails go to the local mail viewer at `http://127.0.0.1:54324`.
+5. **Run the app** in the same shell:
+   - Set `$env:NEXT_PUBLIC_SUPABASE_URL='http://localhost:54321'` and the local anon key printed in step 2. Set the server key only if the app needs one locally.
+   - Then run `pnpm.cmd build` and `pnpm.cmd start`.
+6. **Connect the phone:**
+   - Run `adb devices`; the phone should be listed as `device`.
+   - Run `adb reverse tcp:3000 tcp:3000` and `adb reverse tcp:54321 tcp:54321`.
+   - In Chrome on the phone, open `http://localhost:3000`.
+7. **Preflight (record it on the result sheet before any test):**
+   - In `chrome://inspect` → the tab → Network, sign in and open a pack. **Every** request goes to `localhost:3000` or `localhost:54321`. Any `*.supabase.co`, `asana.com`, `hostaway.com` or `vercel.app` request means **stop**.
+   - The camera opens on the capture screen. That proves the secure context.
+   - In the console, `location.origin` is `http://localhost:3000`.
+8. **Finish:**
+   - Run `pnpm.cmd exec supabase stop` (add `--no-backup` to discard the data).
+   - Run `adb reverse --remove-all`.
+   - Clear the test phone's site data for `localhost`. Do this on the spare phone only.
+
+Unplugging the cable cuts the phone off from the computer: the app and the database become unreachable. That is a deliberate network loss. For T3 and T4, unplug during the wait, then reconnect and rerun the two `adb reverse` commands before returning to the app.
 
 Create one synthetic company, one property, and two users: inspector A and inspector B.
 
@@ -112,7 +142,68 @@ The cursor still materialises each whole record, including its Blob handles. Do 
 
 Report captions typed on an **older** version carry no owner. This build keeps them on the phone but shows them to nobody, because it cannot prove whose they are. They do not block submitting.
 
-So, before release, each person with an open draft report should open it online **on the phone and browser they typed on**, and wait for **Captions saved**. Anything still unsynced should be copied out first. Do not clear browser data.
+The new build never assigns those records to whoever is signed in now. So the release needs proof, **before** the upgrade, that no such unsynced text is still waiting. A staff reminder on its own is not proof.
+
+### 6.1 Why a database check covers most of the risk
+
+Report captions are typed only on the **report page** of a **draft** pack, and only for photos already **attached** to it. Submitting a pack saves its captions to the server first. So unsynced report text can only be waiting for:
+
+- (a) **draft packs that have attached photos**. The check below lists these.
+- (b) photos in packs that were later **submitted** while an older edit stayed on a phone, or **discarded** (soft-deleted) drafts. The database cannot see these; the inspector steps in 6.3 cover them.
+
+### 6.2 Read-only database check (Claude desktop, immediately before release)
+
+Run it on the live project in **read-only** mode, as close to the deploy as practical, and once more right after the deploy. It returns IDs and counts only: no names, no caption text.
+
+```sql
+-- READ ONLY. Draft pre-arrival packs that have attached photos.
+select
+  ep.id                      as pack_id,
+  ep.property_id,
+  ep.created_at::date        as pack_started,
+  count(p.id)                as attached_photos,
+  count(p.id) filter (where coalesce(btrim(p.notes), '') = '') as attached_without_server_caption,
+  max(p.created_at)          as last_attached_at,
+  count(distinct p.uploaded_by) as uploaders
+from public.evidence_packs ep
+join public.photos p
+  on p.evidence_pack_id = ep.id
+ and p.deleted_at is null
+where ep.status = 'draft'
+  and ep.deleted_at is null
+  and ep.pack_type = 'pre_arrival'
+group by ep.id, ep.property_id, ep.created_at
+order by last_attached_at desc;
+```
+
+- **Pass:** zero rows. No open draft report exists, so no unsynced report caption can be waiting for one. Record the time of the check and the number of rows.
+- **Rows returned:** the release waits. For each pack:
+  - The manager asks the uploader to do step 6.3 for that pack and confirm.
+  - Then rerun the check. A pack may stay a draft once its inspector has confirmed "Captions saved" on their own phone and browser; record that confirmation against the pack ID.
+- **The post-deploy rerun:** any pack whose `last_attached_at` is later than the pre-deploy check was touched in the gap. Its inspector does 6.3 again.
+- Packs with only **unattached** uploads (photo upload intents, as on 7 Dec) have no report page yet, so they hold no report captions. Capture captions are protected separately by the queue, and this check does not cover them.
+
+### 6.3 Inspector steps (for what the database cannot see)
+
+Each inspector, on **their own phone and the same browser they usually use** (Chrome or the installed app), before the update:
+
+1. Open every pre-arrival pack they still have as a draft and go to its report page **while online**.
+2. Wait for **Captions saved**. If the page shows a conflict, an orphan or "not saved", tap **Copy my captions (backup)** and send the text to the manager.
+3. Open the report of any pack they submitted in the last two weeks. If it shows leftover text from this phone, copy it to the manager.
+4. Tell the manager: done, the phone model, and the pack(s) checked. No caption text in chats or GitHub.
+5. Do not clear browser data, sign out, uninstall the app or use private browsing.
+
+**Escalate before release** if an inspector's phone is offline, lost, broken or unavailable, or if the inspector cannot sign in. The manager decides whether to wait. The 30 Nov inspector's phone keeps its data untouched; do not use it for this or for testing.
+
+### 6.4 Release record
+
+Release goes ahead only when:
+
+- the check in 6.2 shows zero rows, or every row has a recorded inspector confirmation;
+- every active inspector has confirmed 6.3, or has been explicitly escalated and accepted by the owner;
+- the owner approves the release.
+
+Keep the record (check time, row count, pack IDs, confirmations by role) out of GitHub if it contains names.
 
 ## 7. Result sheet
 
