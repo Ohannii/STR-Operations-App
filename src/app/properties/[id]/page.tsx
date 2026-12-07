@@ -327,11 +327,11 @@ export default async function PropertyPage({
   const draftPackPendingIntentsQuery = draftPack
     ? supabase
         .from('photo_upload_intents')
-        .select('id, created_at')
+        .select('id, created_at, created_by')
         .eq('evidence_pack_id', draftPack.id)
         .eq('state', 'pending')
         .order('created_at', { ascending: true })
-        .returns<{ id: string; created_at: string | null }[]>()
+        .returns<{ id: string; created_at: string | null; created_by: string | null }[]>()
     : null
 
   const submittedPackPhotosQuery =
@@ -377,6 +377,9 @@ export default async function PropertyPage({
   const unresolvedIntents = (draftPackPendingIntentsRes?.data ?? []).map((r) => ({
     id: r.id,
     createdAt: r.created_at,
+    // The photo's uploader: a device caption is applied on recovery only if
+    // it was written by this same person (recovery-captions.ts).
+    createdBy: r.created_by,
   }))
   // FAIL CLOSED (Outcome 3, req 13): if the intent table could not be read —
   // e.g. a preview deployed before the migration — we must NOT report "zero
@@ -584,6 +587,8 @@ export default async function PropertyPage({
                 <UnresolvedIntentsPanel
                   propertyId={property.id}
                   packId={draftPack.id}
+                  userId={ctx.user.id}
+                  companyId={ctx.company.id}
                   intents={unresolvedIntents}
                 />
 

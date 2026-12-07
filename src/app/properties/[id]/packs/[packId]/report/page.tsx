@@ -129,11 +129,18 @@ export default async function PackReportPage({
     .order('uploaded_at', { ascending: true })
     .returns<PrePhotoRow[]>()
 
-  const [{ data: property }, { data: pack }, { data: photos }] = await Promise.all([
-    propertyPromise,
-    packPromise,
-    photosPromise,
-  ])
+  // Uploader of every photo the server knows for this pack, including ones
+  // never attached (upload intents). Device captions left on this phone are
+  // shown or used only for the signed-in user's own uploads; a photo with no
+  // known uploader is never matched (recovery-captions.ts).
+  const intentsPromise = supabase
+    .from('photo_upload_intents')
+    .select('id, created_by')
+    .eq('evidence_pack_id', packId)
+    .returns<{ id: string; created_by: string | null }[]>()
+
+  const [{ data: property }, { data: pack }, { data: photos }, { data: intentRows }] =
+    await Promise.all([propertyPromise, packPromise, photosPromise, intentsPromise])
 
   if (!property || !pack) notFound()
   if (pack.property_id !== propertyId) notFound()
@@ -524,19 +531,37 @@ export default async function PackReportPage({
   // recovery panel (rev 5), which compares this device's leftovers with the
   // final captions, clears only proven-identical drafts, and never calls the
   // server.
+  // Current sign-in + per-photo server uploader: attached photos'
+  // uploaded_by wins over the intent's created_by.
+  const uploaderById: Record<string, string | null> = {
+    ...Object.fromEntries((intentRows ?? []).map((r) => [r.id, r.created_by])),
+    ...Object.fromEntries(photoRows.map((p) => [p.id, p.uploaded_by])),
+  }
+  const deviceScope = { userId: ctx.user.id, companyId: ctx.company.id, uploaderById }
+  // Keyed by the sign-in: a different user or company REMOUNTS the device
+  // caption UI, so no text held in React state survives a switch.
+  const signInKey = `${ctx.user.id}:${ctx.company.id}`
   if (!isDraft) {
     return (
       <>
-        <SubmittedCaptionRecovery packId={pack.id} serverNotes={serverNotes} />
+        <SubmittedCaptionRecovery
+          key={signInKey}
+          propertyId={property.id}
+          packId={pack.id}
+          serverNotes={serverNotes}
+          deviceScope={deviceScope}
+        />
         {page}
       </>
     )
   }
   return (
     <PackCaptionProvider
+      key={signInKey}
       propertyId={property.id}
       packId={pack.id}
       serverNotes={serverNotes}
+      deviceScope={deviceScope}
     >
       {page}
     </PackCaptionProvider>

@@ -25,7 +25,7 @@ import {
   serverText,
   type CaptionDrafts,
 } from './caption-drafts'
-import { journalKeys, memoryKV, writeJournal } from './caption-journal-test-kv'
+import { journalKeys, memoryKV, TEST_OWNER, writeJournal } from './caption-journal-test-kv'
 
 /**
  * P0 caption durability (Unit 377, 21 Oct 2026): the draft store is the
@@ -392,7 +392,7 @@ describe('ITEM 5 — submitted-pack recovery', () => {
   it('LOST RESPONSE + refresh: drafts identical to the submitted captions are cleared', () => {
     const kv = memoryKV()
     writeJournal(kv, 'p', { a: dirty('Lounge clean'), b: dirty(' Balcony locked ') })
-    const items = applySubmittedRecovery('p', { a: 'Lounge clean', b: 'Balcony locked' }, kv)
+    const { items } = applySubmittedRecovery('p', { a: 'Lounge clean', b: 'Balcony locked' }, TEST_OWNER, kv)
     expect(items).toEqual([])
     expect(journalKeys(kv, 'p')).toEqual([]) // proven delivered -> gone
   })
@@ -400,7 +400,7 @@ describe('ITEM 5 — submitted-pack recovery', () => {
   it('SUBMITTED ELSEWHERE + refresh: differing text is KEPT and exposed', () => {
     const kv = memoryKV()
     writeJournal(kv, 'p', { a: dirty('my wording'), b: dirty('same') })
-    const items = applySubmittedRecovery('p', { a: 'their wording', b: 'same' }, kv)
+    const { items } = applySubmittedRecovery('p', { a: 'their wording', b: 'same' }, TEST_OWNER, kv)
     expect(items.map(({ photoId, local, server, kind }) => ({ photoId, local, server, kind }))).toEqual([
       { photoId: 'a', local: 'my wording', server: 'their wording', kind: 'differs' },
     ])
@@ -416,7 +416,7 @@ describe('ITEM 5 — submitted-pack recovery', () => {
       { x: dirty('for a removed photo') },
       { 'orphan-y': { photoId: 'y', text: 'orphan', removedAt: 1, reason: 'removed' } },
     )
-    const items = applySubmittedRecovery('p', { a: 'final' }, kv)
+    const { items } = applySubmittedRecovery('p', { a: 'final' }, TEST_OWNER, kv)
     expect(items.map((i) => [i.photoId, i.kind]).sort()).toEqual([
       ['x', 'not_in_pack'],
       ['y', 'not_in_pack'],
@@ -427,8 +427,8 @@ describe('ITEM 5 — submitted-pack recovery', () => {
   it('only an explicit discard removes the recovery copies — exactly those shown', () => {
     const kv = memoryKV()
     writeJournal(kv, 'p', { a: dirty('mine') })
-    applySubmittedRecovery('p', { a: 'theirs' }, kv)
-    const items = applySubmittedRecovery('p', { a: 'theirs' }, kv) // refresh again: still kept
+    applySubmittedRecovery('p', { a: 'theirs' }, TEST_OWNER, kv)
+    const { items } = applySubmittedRecovery('p', { a: 'theirs' }, TEST_OWNER, kv) // refresh again: still kept
     expect(journalKeys(kv, 'p')).toHaveLength(1)
     discardDeviceCaptions(items, kv)
     expect(journalKeys(kv, 'p')).toEqual([])
@@ -437,7 +437,7 @@ describe('ITEM 5 — submitted-pack recovery', () => {
   it('a record CHANGED after it was shown survives the discard (another editor)', () => {
     const kv = memoryKV()
     writeJournal(kv, 'p', { a: { ...dirty('shown text'), editId: 'e1' } })
-    const items = applySubmittedRecovery('p', { a: 'theirs' }, kv)
+    const { items } = applySubmittedRecovery('p', { a: 'theirs' }, TEST_OWNER, kv)
     writeJournal(kv, 'p', { a: { ...dirty('typed afterwards'), editedAt: 9, editId: 'e1' } })
     discardDeviceCaptions(items, kv)
     expect(loadPersistedStore('p', kv).entries.a.text).toBe('typed afterwards')

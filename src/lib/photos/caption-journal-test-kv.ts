@@ -13,6 +13,7 @@ import {
   orphanToStored,
   type CaptionDrafts,
   type CaptionOrphans,
+  type JournalOwner,
   type KV,
 } from './caption-drafts'
 
@@ -49,6 +50,9 @@ export function memoryKV(): MemoryKV {
   return kv
 }
 
+/** The signed-in person in tests that are not about ownership. */
+export const TEST_OWNER: JournalOwner = { userId: 'user-1', companyId: 'company-1' }
+
 /** Put records on the device as an EARLIER editor would have left them. */
 export function writeJournal(
   kv: KV,
@@ -56,13 +60,15 @@ export function writeJournal(
   drafts: CaptionDrafts,
   orphans: CaptionOrphans = {},
   editIdPrefix = 'earlier',
+  /** null = a record written before ownership stamping. */
+  owner: JournalOwner | null = TEST_OWNER,
 ): void {
   for (const [photoId, e] of Object.entries(drafts)) {
     const editId = e.editId ?? `${editIdPrefix}-${photoId}`
-    kv.setItem(captionEditKey(packId, photoId, editId), JSON.stringify(entryToStored(photoId, editId, e)))
+    kv.setItem(captionEditKey(packId, photoId, editId), JSON.stringify(entryToStored(photoId, editId, e, owner)))
   }
   for (const [editId, o] of Object.entries(orphans)) {
-    kv.setItem(captionEditKey(packId, o.photoId, editId), JSON.stringify(orphanToStored(editId, o)))
+    kv.setItem(captionEditKey(packId, o.photoId, editId), JSON.stringify(orphanToStored(editId, o, owner)))
   }
 }
 

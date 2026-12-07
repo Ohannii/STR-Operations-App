@@ -6,7 +6,7 @@ import {
   type CaptionSaveResult,
 } from './caption-autosave'
 import { loadPersistedStore, type CaptionDrafts, type CaptionOrphans } from './caption-drafts'
-import { journalKeys, memoryKV, writeJournal, type MemoryKV } from './caption-journal-test-kv'
+import { journalKeys, memoryKV, TEST_OWNER, writeJournal, type MemoryKV } from './caption-journal-test-kv'
 
 /**
  * Behavioural proof of the autosave controller with fake timers — the
@@ -45,6 +45,7 @@ function makeHarness(opts?: {
   }
   const controller = new CaptionAutosave({
     packId: 'pack-1',
+    owner: TEST_OWNER,
     save: async (photoId, note, expected) => {
       calls.push({ photoId, note, expected })
       if (opts?.manualResolve) {
@@ -751,6 +752,7 @@ describe('REV 6.1 BLOCKER 1 — typing while a save is in flight never creates a
     const kv = memoryKV()
     const controller = new CaptionAutosave({
       packId: 'pack-1',
+      owner: TEST_OWNER,
       save: (photoId, note, expected) => {
         calls.push({ note, expected })
         return fake.save(photoId, note, expected)
