@@ -17,9 +17,11 @@ The app and a disposable Supabase (Postgres, Auth, Storage) run on one computer.
 
 ### 2.1 Hard boundaries
 
-- **Never run any `supabase` command in the owner's main checkout** (`C:\Users\annem\Projects\STR-Operations-App`). Its `supabase/.temp/project-ref` links it to production. Use only a worktree under `C:\Users\annem\Projects\STR-wt\` that has **no** `supabase/.temp` folder.
-- **Allowed commands:** `supabase start`, `supabase status`, `supabase db reset` (local only, without `--linked` or `--db-url`) and `supabase stop`.
-  - **Never:** `link`, `db push`, `migration repair`, `--linked`, `--db-url` or `--project-ref`.
+- **Run `supabase` commands only inside the dedicated test worktree** (`C:\Users\annem\Projects\STR-wt\fix-photo-recovery-captions`). **Never** run them in the owner's main folder (`C:\Users\annem\Projects\STR-Operations-App`): its Supabase CLI is **linked to the production project** (`supabase/.temp/project-ref`).
+  - Before every session, `cd` into the test worktree and confirm `Test-Path supabase\.temp` prints `False`. If it prints `True`, stop.
+- **Allowed commands, and only these:** `supabase start`, `supabase status` and `supabase stop` (with or without `--no-backup`).
+  - **`supabase db reset` is not allowed.**
+  - **Never:** `link`, `db push`, `db reset`, `migration repair`, `--linked`, `--db-url` or `--project-ref`.
   - Claude Code's permission rules deny every `supabase` command. The owner runs them, or approves a narrow exception.
 - **No `.env` or `.env.local` in the test checkout.** Values are set in the shell for that session only.
 - **No Asana, Hostaway or Vercel variables** in that shell. Before starting, check with `Get-ChildItem env: | Where-Object Name -Match 'ASANA|HOSTAWAY|SUPABASE|VERCEL'`, which shows names only. Any match from a profile or a previous session must be removed for that shell.
@@ -31,9 +33,11 @@ The app and a disposable Supabase (Postgres, Auth, Storage) run on one computer.
    - Docker Desktop must be running.
    - Install Android platform tools, which provide `adb`. It is not installed on this computer today.
    - On each spare phone, enable Developer options → USB debugging.
-2. **Start the local stack:** in the test worktree, run `pnpm.cmd exec supabase start`.
+2. **Start a fresh local stack** in the test worktree (after the `Test-Path` check above):
+   - Run `pnpm.cmd exec supabase stop --no-backup`. This discards any earlier local test data. On the very first run there is nothing to stop.
+   - Then run `pnpm.cmd exec supabase start`.
    - It prints the local API URL (`http://127.0.0.1:54321`) and local-only anon and service keys. These are generic local keys, not production keys; still, do not paste them anywhere public.
-3. **Prove migrations replay:** run `pnpm.cmd exec supabase db reset`. It rebuilds the local database from all files in `supabase/migrations/`. If any migration fails, **stop and report the file name**. Do not edit an applied migration.
+3. **Prove migrations replay:** a fresh `supabase start` builds the empty local database from every file in `supabase/migrations/`. If it reports a failing migration, **stop and report the file name**. Do not edit an applied migration. For a clean database later, repeat step 2; never use `db reset`.
 4. **Synthetic data:**
    - Create one company and one property, both named `TEST …`.
    - Create two users, inspector A and inspector B, through the app's normal sign-up on the local stack. Local emails go to the local mail viewer at `http://127.0.0.1:54324`.
@@ -49,7 +53,7 @@ The app and a disposable Supabase (Postgres, Auth, Storage) run on one computer.
    - The camera opens on the capture screen. That proves the secure context.
    - In the console, `location.origin` is `http://localhost:3000`.
 8. **Finish:**
-   - Run `pnpm.cmd exec supabase stop` (add `--no-backup` to discard the data).
+   - In the test worktree, run `pnpm.cmd exec supabase stop --no-backup`. This discards the synthetic data.
    - Run `adb reverse --remove-all`.
    - Clear the test phone's site data for `localhost`. Do this on the spare phone only.
 
